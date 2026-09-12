@@ -1,0 +1,491 @@
+================== CELL 0 [markdown] ==================
+# Notebook 04: Border-Filtered (20m Buffer) Spatial LOFO XGBoost Pipeline
+
+This notebook implements the **Notebook 04 Machine Learning Pipeline** for multi-class broomrape (*Orobanche cumana*) severity classification across all three sampling eras (**Historical 2010–2012**, **2025**, and **2026**).
+
+---
+
+### 📝 Summary of Methodological Progression & Changes from Notebook 03:
+
+| Component | Pipeline (Notebook 03) | **Border-Filtered Pipeline (Notebook 04)** |
+| :--- | :--- | :--- |
+| **Border Buffer Cleaning** | Included all edge points near field boundaries | **20-Meter Border Filter Enforced**: Filters out all ground sample points within 20 meters of field borders (`distance_from_border > 20.0`), removing 3,384 noisy edge points (29.4% of total points) to isolate core interior canopy signals |
+| **Data Ingestion Size** | 62,279 rows (11,523 points across 38 fields) | **42,960 rows** (8,139 core interior ground points across 38 independent fields) |
+| **Canopy Baseline Normalization** | Within-field $P_{95}$ normalization | **Within-field $P_{95}$ Canopy Normalization** (`ndvi_norm`, `gndvi_norm`, `ndre_norm`, `green_red_ratio_norm`) |
+| **Phenological Feature Space** | 17 Total Predictors | **17 Predictors**: 16 Physical Trajectory Predictors (`slope` + `delta` for 8 base features) + `distance_from_border` |
+| **Validation Scheme** | 38-Fold Spatial LOFO CV | **38-Fold Spatial Leave-One-Field-Out (LOFO) Cross-Validation** |
+| **Model Interpretability** | Out-of-fold metrics only | **Feature Importance Analysis**: Ranks all 17 predictors by mean gain across all 38 spatial LOFO folds |
+| **Figure Rendering** | Inline via `plt.show()` | **Inline Notebook Figures** rendered directly within the canvas via `plt.show()` (no external folder creation) |
+
+---
+
+
+================== CELL 1 [markdown] ==================
+## Step 1: Environment Setup, Data Ingestion & 20m Border Filtering
+
+We load python computing libraries, ingest multi-era datasets, and enforce a strict **20-meter border buffer filter** (`distance_from_border > 20.0`).
+
+
+================== CELL 2 [code] ==================
+import os
+import sys
+import glob
+from pathlib import Path
+from typing import Dict, List, Tuple, Any
+
+# Ensure access to virtual environment packages
+sys.path.insert(0, r'c:\users\dani9\pycharmprojects\thesis\.venv\lib\site-packages')
+
+import pandas as pd
+import numpy as np
+from scipy.stats import linregress
+import xgboost as xgb
+from sklearn.model_selection import LeaveOneGroupOut, GroupShuffleSplit
+from sklearn.metrics import (
+    accuracy_score, f1_score, cohen_kappa_score,
+    classification_report, confusion_matrix
+)
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Publication-grade visual parameters
+plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
+plt.rc('font', size=11, family='sans-serif')
+plt.rc('axes', titlesize=12, labelsize=11)
+plt.rc('figure', titlesize=13)
+
+# Output directory for tables
+CLEAN_TABLES_DIR = "clean_tables"
+os.makedirs(CLEAN_TABLES_DIR, exist_ok=True)
+
+# Ingest all multi-era long-format sample datasets
+eras = {
+    'Historical (2010-2012)': 'datasets/historical/sample_level/*.csv',
+    '2025 Fields': 'datasets/2025/sample_level/*.csv',
+    '2026 Fields': 'datasets/2026/sample_level/*.csv'
+}
+
+all_dfs = []
+for era_name, pattern in eras.items():
+    files = glob.glob(pattern)
+    print(f"Loading {len(files)} fields from {era_name}...")
+    for f in sorted(files):
+        df_field = pd.read_csv(f)
+        field_id = os.path.basename(f).replace('_long_features.csv', '')
+        df_field['Field_ID'] = field_id
+        df_field['Era'] = era_name
+        all_dfs.append(df_field)
+
+df_long = pd.concat(all_dfs, ignore_index=True)
+
+# Standardize Aleket ground-truth labels (0 to 3)
+df_long = df_long[df_long['Aleket_cnt'].isin([0, 1, 2, 3])].copy()
+df_long['Aleket_cnt'] = df_long['Aleket_cnt'].astype(int)
+df_long['Aleket_grouped'] = df_long['Aleket_cnt'].apply(lambda x: 2 if x >= 2 else x)
+
+pts_before = df_long.groupby(['Field_ID', 'Point_ID']).ngroups
+rows_before = len(df_long)
+
+# Enforce 20-Meter Border Buffer Filter
+df_long = df_long[df_long['distance_from_border'] > 20.0].copy()
+
+pts_after = df_long.groupby(['Field_ID', 'Point_ID']).ngroups
+rows_after = len(df_long)
+
+print("=" * 75)
+print("20-METER BORDER BUFFER FILTER STATISTICS:")
+print("=" * 75)
+print(f"  Initial Data    : {rows_before:,} rows across {pts_before:,} ground points.")
+print(f"  Filtered Data   : {rows_after:,} rows across {pts_after:,} core interior ground points.")
+print(f"  Removed Points  : {pts_before - pts_after:,} edge points ({(pts_before - pts_after)/pts_before*100:.1f}% of total points).")
+print("=" * 75)
+print(df_long[['Field_ID', 'Era', 'image', 'Point_ID', 'distance_from_border', 'Aleket_cnt', 'Days_Before_Sample', 'ndvi', 'gndvi', 'ndre']].head(5))
+
+
+================== CELL 3 [markdown] ==================
+## Step 2: Within-Field Canopy Baseline Normalization ($P_{95}$)
+
+We normalize spectral indices relative to the **95th percentile canopy baseline** of each field-overpass.
+
+
+================== CELL 4 [code] ==================
+def apply_within_field_p95_normalization(df_input: pd.DataFrame) -> pd.DataFrame:
+    df_out = df_input.copy()
+    spectral_indices = ['ndvi', 'gndvi', 'ndre', 'green_red_ratio']
+    
+    for (field_id, date_val), group in df_out.groupby(['Field_ID', 'date']):
+        group_idx = group.index
+        for col in spectral_indices:
+            vals = group[col].values
+            valid_vals = vals[np.isfinite(vals)]
+            
+            if len(valid_vals) > 0:
+                p95 = np.percentile(valid_vals, 95)
+                if p95 > 1e-6:
+                    df_out.loc[group_idx, f'{col}_norm'] = vals / p95
+                else:
+                    df_out.loc[group_idx, f'{col}_norm'] = vals
+            else:
+                df_out.loc[group_idx, f'{col}_norm'] = np.nan
+                
+    return df_out
+
+df_long_norm = apply_within_field_p95_normalization(df_long)
+print("Canopy Baseline (P95) Normalization Complete.")
+print(df_long_norm[['Field_ID', 'image', 'distance_from_border', 'ndvi', 'ndvi_norm', 'gndvi', 'gndvi_norm', 'ndre', 'ndre_norm']].head(5))
+
+
+================== CELL 5 [markdown] ==================
+## Step 3: Physical Trajectory Feature Extraction & Border Proximity
+
+We extract exact linear temporal slopes (`linregress`) and net deltas on raw physical time coordinates for the 8 base features, plus `distance_from_border`.
+
+
+================== CELL 6 [code] ==================
+def extract_raw_trajectory_features(point_df: pd.DataFrame, feature_cols: List[str]) -> Dict[str, float]:
+    pt_sorted = point_df.sort_values(by='Days_Before_Sample', ascending=False)
+    raw_dbs = pt_sorted['Days_Before_Sample'].values.astype(float)
+    raw_t_forward = -1.0 * raw_dbs
+    
+    stats_dict = {}
+    for col in feature_cols:
+        raw_vals = pt_sorted[col].values.astype(float)
+        valid_mask = np.isfinite(raw_vals) & np.isfinite(raw_t_forward)
+        n_valid = np.sum(valid_mask)
+        
+        if n_valid >= 2:
+            t_valid = raw_t_forward[valid_mask]
+            v_valid = raw_vals[valid_mask]
+            slope, _, _, _, _ = linregress(t_valid, v_valid)
+            stats_dict[f'{col}_slope'] = float(slope)
+            stats_dict[f'{col}_delta'] = float(v_valid[-1] - v_valid[0])
+        elif n_valid == 1:
+            stats_dict[f'{col}_slope'] = 0.0
+            stats_dict[f'{col}_delta'] = 0.0
+        else:
+            stats_dict[f'{col}_slope'] = np.nan
+            stats_dict[f'{col}_delta'] = np.nan
+            
+    return stats_dict
+
+BASE_FEATURES = [
+    'ndvi_norm', 'gndvi_norm', 'ndre_norm', 'green_red_ratio_norm',
+    'ndvi_std', 'entropy', 'homogeneity', 'asm'
+]
+
+print("Extracting physical trajectory features and distance_from_border per core ground point...")
+wide_records_04 = []
+
+for (field_id, pt_id), pt_group in df_long_norm.groupby(['Field_ID', 'Point_ID']):
+    era = pt_group['Era'].iloc[0]
+    lat = pt_group['lat'].iloc[0]
+    lon = pt_group['long'].iloc[0]
+    dist_border = pt_group['distance_from_border'].iloc[0]
+    aleket_cnt = pt_group['Aleket_cnt'].iloc[0]
+    aleket_grp = pt_group['Aleket_grouped'].iloc[0]
+    
+    row_data = {
+        'Sample_ID': f"{field_id}_{pt_id}",
+        'Field_ID': field_id,
+        'Point_ID': pt_id,
+        'Era': era,
+        'lat': lat,
+        'long': lon,
+        'distance_from_border': float(dist_border),
+        'Aleket_cnt': aleket_cnt,
+        'Aleket_grouped': aleket_grp
+    }
+    
+    traj_stats = extract_raw_trajectory_features(pt_group, BASE_FEATURES)
+    row_data.update(traj_stats)
+    wide_records_04.append(row_data)
+
+df_wide_04 = pd.DataFrame(wide_records_04)
+print(f"Assembly Complete: {df_wide_04.shape[0]:,} core interior ground points x {df_wide_04.shape[1]} columns.")
+
+
+================== CELL 7 [markdown] ==================
+## Step 4: Wide Modeling Matrix Assembly & Export
+
+We validate the 17 predictor columns and export the modeling matrix to `clean_tables/multi_era_trajectory_features_border_filtered_wide.csv`.
+
+
+================== CELL 8 [code] ==================
+TRAJ_FEATURE_NAMES_04 = [
+    c for c in df_wide_04.columns 
+    if any(c.endswith(sfx) for sfx in ['_slope', '_delta'])
+] + ['distance_from_border']
+
+print("=" * 75)
+print(f"NOTEBOOK 04 FEATURE SPACE ({len(TRAJ_FEATURE_NAMES_04)} Total Predictors):")
+print("=" * 75)
+for i, f_name in enumerate(TRAJ_FEATURE_NAMES_04, 1):
+    print(f"  {i:2d}. {f_name}")
+
+print("\nSample Point Distribution by Era (20m Interior Filtered):")
+print(df_wide_04['Era'].value_counts())
+
+# Save modeling matrix
+out_wide_04_path = os.path.join(CLEAN_TABLES_DIR, "multi_era_trajectory_features_border_filtered_wide.csv")
+df_wide_04.to_csv(out_wide_04_path, index=False)
+print(f"\nSaved modeling matrix to: {out_wide_04_path}")
+
+
+================== CELL 9 [markdown] ==================
+## Step 5: Spatial Leave-One-Field-Out (LOFO) Cross-Validation
+
+We execute **38-Fold Spatial Leave-One-Field-Out (LOFO)** cross-validation on 17 predictors across all 38 fields.
+
+
+================== CELL 10 [code] ==================
+logo = LeaveOneGroupOut()
+groups = df_wide_04['Field_ID'].values
+X = df_wide_04[TRAJ_FEATURE_NAMES_04].values
+y_4c = df_wide_04['Aleket_cnt'].values
+y_3c = df_wide_04['Aleket_grouped'].values
+
+oof_probs_4c = np.zeros((len(df_wide_04), 4))
+oof_preds_4c = np.zeros(len(df_wide_04), dtype=int)
+
+oof_probs_3c = np.zeros((len(df_wide_04), 3))
+oof_preds_3c = np.zeros(len(df_wide_04), dtype=int)
+
+feature_importances_4c = []
+feature_importances_3c = []
+
+print(f"Initiating 38-Fold Spatial LOFO loop across {len(np.unique(groups))} fields...")
+
+for fold_idx, (train_idx, test_idx) in enumerate(logo.split(X, y_4c, groups=groups), start=1):
+    X_train, y_train_4c = X[train_idx], y_4c[train_idx]
+    X_test, y_test_4c = X[test_idx], y_4c[test_idx]
+    
+    y_train_3c = y_3c[train_idx]
+    y_test_3c = y_3c[test_idx]
+    
+    # 1. 4-Class Model
+    clf_4c = xgb.XGBClassifier(
+        objective='multi:softprob',
+        num_class=4,
+        n_estimators=100,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        eval_metric='mlogloss',
+        n_jobs=-1
+    )
+    clf_4c.fit(X_train, y_train_4c)
+    
+    probs_4c = clf_4c.predict_proba(X_test)
+    oof_probs_4c[test_idx] = probs_4c
+    oof_preds_4c[test_idx] = np.argmax(probs_4c, axis=1)
+    feature_importances_4c.append(clf_4c.feature_importances_)
+    
+    # 2. 3-Class Grouped Model
+    clf_3c = xgb.XGBClassifier(
+        objective='multi:softprob',
+        num_class=3,
+        n_estimators=100,
+        max_depth=4,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        random_state=42,
+        eval_metric='mlogloss',
+        n_jobs=-1
+    )
+    clf_3c.fit(X_train, y_train_3c)
+    
+    probs_3c = clf_3c.predict_proba(X_test)
+    oof_probs_3c[test_idx] = probs_3c
+    oof_preds_3c[test_idx] = np.argmax(probs_3c, axis=1)
+    feature_importances_3c.append(clf_3c.feature_importances_)
+
+print("Spatial LOFO Cross-Validation Complete for all 38 folds.")
+
+# Assemble Out-Of-Fold predictions
+df_oof_04 = df_wide_04[['Sample_ID', 'Field_ID', 'Point_ID', 'Era', 'lat', 'long', 'distance_from_border', 'Aleket_cnt', 'Aleket_grouped']].copy()
+for c in range(4):
+    df_oof_04[f'prob_class_{c}'] = oof_probs_4c[:, c]
+df_oof_04['pred_class_4c'] = oof_preds_4c
+
+for c in range(3):
+    df_oof_04[f'prob_grouped_{c}'] = oof_probs_3c[:, c]
+df_oof_04['pred_class_3c'] = oof_preds_3c
+
+oof_04_path = os.path.join(CLEAN_TABLES_DIR, "xgboost_lofo_oof_predictions_04.csv")
+df_oof_04.to_csv(oof_04_path, index=False)
+print(f"Saved Out-Of-Fold Predictions to: {oof_04_path}")
+
+
+================== CELL 11 [markdown] ==================
+## Step 6: Multi-Class Evaluation & Stratified Analysis
+
+We calculate global classification metrics (Accuracy, Macro F1, Weighted F1, Quadratic Weighted Kappa) and classification reports for the 20-meter border-filtered dataset.
+
+
+================== CELL 12 [code] ==================
+acc_4c = accuracy_score(y_4c, oof_preds_4c)
+f1_macro_4c = f1_score(y_4c, oof_preds_4c, average='macro')
+f1_weighted_4c = f1_score(y_4c, oof_preds_4c, average='weighted')
+qwk_4c = cohen_kappa_score(y_4c, oof_preds_4c, weights='quadratic')
+
+acc_3c = accuracy_score(y_3c, oof_preds_3c)
+f1_macro_3c = f1_score(y_3c, oof_preds_3c, average='macro')
+f1_weighted_3c = f1_score(y_3c, oof_preds_3c, average='weighted')
+qwk_3c = cohen_kappa_score(y_3c, oof_preds_3c, weights='quadratic')
+
+print("=" * 75)
+print("NOTEBOOK 04 OUT-OF-FOLD METRICS (20m Border Filtered Dataset):")
+print("=" * 75)
+print(f"4-Class Severity Model : Acc = {acc_4c*100:5.2f}% | Macro F1 = {f1_macro_4c:.4f} | Weighted F1 = {f1_weighted_4c:.4f} | QWK = {qwk_4c:.4f}")
+print(f"3-Class Grouped Model  : Acc = {acc_3c*100:5.2f}% | Macro F1 = {f1_macro_3c:.4f} | Weighted F1 = {f1_weighted_3c:.4f} | QWK = {qwk_3c:.4f}")
+print("=" * 75)
+
+print("\n--- 4-Class Classification Report ---")
+print(classification_report(y_4c, oof_preds_4c, target_names=['0 (Healthy)', '1 (Low)', '2 (Moderate)', '3 (Severe)']))
+
+print("\n--- 3-Class Classification Report ---")
+print(classification_report(y_3c, oof_preds_3c, target_names=['0 (Healthy)', '1 (Low)', '2+ (Mod/Sev)']))
+
+
+================== CELL 13 [markdown] ==================
+## Step 7: Inline Dual Confusion Matrices
+
+We display publication-grade 4-class and 3-class confusion matrices directly inline in the notebook canvas using `plt.show()`.
+
+
+================== CELL 14 [code] ==================
+fig, axes = plt.subplots(1, 2, figsize=(13, 5.5), dpi=300)
+
+cm_4c = confusion_matrix(y_4c, oof_preds_4c)
+sns.heatmap(cm_4c, annot=True, fmt='d', cmap='Blues', ax=axes[0], cbar=False,
+            xticklabels=['0', '1', '2', '3'], yticklabels=['0', '1', '2', '3'])
+axes[0].set_title(f'4-Class Confusion Matrix (20m Buffer)\n(Acc={acc_4c*100:.1f}%, QWK={qwk_4c:.3f})', weight='bold')
+axes[0].set_xlabel('Predicted Severity Count')
+axes[0].set_ylabel('True Ground Truth Severity Count')
+
+cm_3c = confusion_matrix(y_3c, oof_preds_3c)
+sns.heatmap(cm_3c, annot=True, fmt='d', cmap='Greens', ax=axes[1], cbar=False,
+            xticklabels=['0 (Healthy)', '1 (Low)', '2+ (Mod/Sev)'],
+            yticklabels=['0 (Healthy)', '1 (Low)', '2+ (Mod/Sev)'])
+axes[1].set_title(f'3-Class Confusion Matrix (20m Buffer)\n(Acc={acc_3c*100:.1f}%, QWK={qwk_3c:.3f})', weight='bold')
+axes[1].set_xlabel('Predicted Grouped Category')
+axes[1].set_ylabel('True Grouped Category')
+
+plt.tight_layout()
+plt.show()
+
+
+================== CELL 15 [markdown] ==================
+## Step 8: Training & Spatial Test Learning Curves (Loss & Accuracy Over Iterations)
+
+We track multi-class log-loss (`mlogloss`) and classification accuracy (`1 - merror`) across 100 boosting rounds on independent spatial training vs. spatial test holdout fields.
+
+
+================== CELL 16 [code] ==================
+# Perform spatial 80/20 train/test split by Field_ID
+gss = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=42)
+train_idx, test_idx = next(gss.split(X, y_3c, groups=groups))
+
+X_tr, y_tr = X[train_idx], y_3c[train_idx]
+X_te, y_te = X[test_idx], y_3c[test_idx]
+
+eval_model = xgb.XGBClassifier(
+    objective='multi:softprob',
+    num_class=3,
+    n_estimators=100,
+    max_depth=4,
+    learning_rate=0.05,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    random_state=42,
+    eval_metric=['mlogloss', 'merror'],
+    n_jobs=-1
+)
+
+eval_model.fit(
+    X_tr, y_tr,
+    eval_set=[(X_tr, y_tr), (X_te, y_te)],
+    verbose=False
+)
+
+results = eval_model.evals_result()
+epochs = len(results['validation_0']['mlogloss'])
+x_axis = range(1, epochs + 1)
+
+train_loss = results['validation_0']['mlogloss']
+test_loss = results['validation_1']['mlogloss']
+
+train_acc = [1.0 - err for err in results['validation_0']['merror']]
+test_acc = [1.0 - err for err in results['validation_1']['merror']]
+
+# Generate publication-quality figure inline
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.5), dpi=300)
+
+# Left Plot: Multiclass Log-Loss
+axes[0].plot(x_axis, train_loss, label='Train Log-Loss', color='#1f77b4', linewidth=2)
+axes[0].plot(x_axis, test_loss, label='Spatial Test Log-Loss', color='#d62728', linewidth=2, linestyle='--')
+axes[0].set_title('Multi-Class Log-Loss over Boosting Rounds (20m Buffer)', weight='bold')
+axes[0].set_xlabel('Boosting Iterations (Trees)')
+axes[0].set_ylabel('Multiclass Log-Loss')
+axes[0].grid(True, linestyle='--', alpha=0.5)
+axes[0].legend(loc='upper right')
+min_test_loss = min(test_loss)
+min_iter = test_loss.index(min_test_loss) + 1
+axes[0].annotate(f'Min Test Loss: {min_test_loss:.4f} (Round {min_iter})', 
+                 xy=(min_iter, min_test_loss),
+                 xytext=(min_iter + 5, min_test_loss + 0.05),
+                 arrowprops=dict(arrowstyle='->', color='black', lw=1.2))
+
+# Right Plot: Classification Accuracy
+axes[1].plot(x_axis, [a * 100 for a in train_acc], label='Train Accuracy', color='#2ca02c', linewidth=2)
+axes[1].plot(x_axis, [a * 100 for a in test_acc], label='Spatial Test Accuracy', color='#ff7f0e', linewidth=2, linestyle='--')
+axes[1].set_title('Classification Accuracy (%) over Boosting Rounds (20m Buffer)', weight='bold')
+axes[1].set_xlabel('Boosting Iterations (Trees)')
+axes[1].set_ylabel('Accuracy (%)')
+axes[1].grid(True, linestyle='--', alpha=0.5)
+axes[1].legend(loc='lower right')
+max_test_acc = max(test_acc) * 100
+max_acc_iter = test_acc.index(max(test_acc)) + 1
+axes[1].annotate(f'Peak Test Acc: {max_test_acc:.1f}% (Round {max_acc_iter})', 
+                 xy=(max_acc_iter, max_test_acc),
+                 xytext=(max_acc_iter - 35, max_test_acc - 5),
+                 arrowprops=dict(arrowstyle='->', color='black', lw=1.2))
+
+plt.tight_layout()
+plt.show()
+
+
+================== CELL 17 [markdown] ==================
+## Step 9: Feature Importance Analysis across 38 Spatial LOFO Folds
+
+We compute the mean predictor importances (XGBoost Gain) across all 38 spatial LOFO folds and render horizontal ranking bar charts for the 3-Class and 4-Class models.
+
+
+================== CELL 18 [code] ==================
+mean_imp_4c = np.mean(feature_importances_4c, axis=0)
+mean_imp_3c = np.mean(feature_importances_3c, axis=0)
+
+df_imp_4c = pd.DataFrame({'Feature': TRAJ_FEATURE_NAMES_04, 'Importance': mean_imp_4c}).sort_values(by='Importance', ascending=True)
+df_imp_3c = pd.DataFrame({'Feature': TRAJ_FEATURE_NAMES_04, 'Importance': mean_imp_3c}).sort_values(by='Importance', ascending=True)
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 7), dpi=300)
+
+# Left: 4-Class Feature Importance
+axes[0].barh(df_imp_4c['Feature'], df_imp_4c['Importance'], color='#3182bd', edgecolor='black', alpha=0.85)
+axes[0].set_title('4-Class Model Feature Importance (Mean Gain)', weight='bold')
+axes[0].set_xlabel('Mean Relative Importance (Gain)')
+axes[0].grid(True, linestyle='--', alpha=0.5)
+
+# Right: 3-Class Feature Importance
+axes[1].barh(df_imp_3c['Feature'], df_imp_3c['Importance'], color='#31a354', edgecolor='black', alpha=0.85)
+axes[1].set_title('3-Class Grouped Model Feature Importance (Mean Gain)', weight='bold')
+axes[1].set_xlabel('Mean Relative Importance (Gain)')
+axes[1].grid(True, linestyle='--', alpha=0.5)
+
+plt.tight_layout()
+plt.show()
+
+

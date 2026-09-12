@@ -1,0 +1,74 @@
+{
+    "id": "20260207_082037_84_2568",
+    "type": "Feature",
+    "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [
+                    35.520318475866645,
+                    32.407825237219036
+                ],
+                [
+                    35.520010380494874,
+                    32.4033381316827
+                ],
+                [
+                    35.51979713247312,
+                    32.40318669679735
+                ],
+                [
+                    35.519472158784495,
+                    32.403102027219724
+                ],
+                [
+                    35.5189453661262,
+                    32.40293237823792
+                ],
+                [
+                    35.518015989976014,
+                    32.402896702110475
+                ],
+                [
+                    35.51844896204564,
+                    32.4081563957209
+                ],
+                [
+                    35.520318475866645,
+                    32.407825237219036
+                ]
+            ]
+        ]
+    },
+    "properties": {
+        "acquired": "2026-02-07T08:20:37.843513Z",
+        "anomalous_pixels": 0,
+        "clear_confidence_percent": 96,
+        "clear_percent": 100,
+        "cloud_cover": 0.0,
+        "cloud_percent": 0,
+        "data_version": "20260207T191237Z",
+        "ground_control": true,
+        "gsd": 4,
+        "heavy_haze_percent": 0,
+        "instrument": "PSB.SD",
+        "item_type": "PSScene",
+        "light_haze_percent": 0,
+        "pixel_resolution": 3,
+        "provider": "planetscope",
+        "published": "2026-02-07T18:05:24Z",
+        "publishing_stage": "finalized",
+        "quality_category": "standard",
+        "satellite_azimuth": 100.4,
+        "satellite_id": "2568",
+        "shadow_percent": 0,
+        "snow_ice_percent": 0,
+        "strip_id": "8584540",
+        "sun_azimuth": 152.4,
+        "sun_elevation": 38,
+        "updated": "2026-02-08T06:34:11Z",
+        "view_angle": 5,
+        "visible_confidence_percent": 96,
+        "visible_percent": 100
+    }
+}

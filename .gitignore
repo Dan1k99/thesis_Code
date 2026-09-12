@@ -1,0 +1,41 @@
+# Environment variables and API keys
+.env
+.env.*
+!.env.example
+*.env
+*.key
+*.token
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+
+# Virtual environments
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Jupyter Notebook checkpoints & backups
+.ipynb_checkpoints/
+*.ipynb.bak
+pipeline.ipynb.bak
+
+# IDE and OS metadata
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+ehthumbs.db
+
+# Large unclipped Planet raw satellite scenes (>100MB GitHub limit)
+data/raw_chips_2026/*AnalyticMS_SR.tif
+data/raw_chips_2026/*udm2.tif
+!data/raw_chips_2026/*_clip.tif

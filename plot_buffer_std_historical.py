@@ -10,7 +10,7 @@ import pyproj
 from datetime import datetime
 
 # --- Configuration ---
-INPUT_DIR = "field_temporal_datasets_long"
+INPUT_DIR = "datasets/historical/sample_level"
 OUTPUT_DIR = "buffer_STD"
 TARGET_CRS = "EPSG:32636"
 os.makedirs(OUTPUT_DIR, exist_ok=True)

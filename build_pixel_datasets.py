@@ -15,6 +15,7 @@ import rasterio
 import rasterio.mask
 import rasterio.transform
 from rasterio.windows import Window
+from rasterio.warp import reproject, Resampling
 import pyproj
 from shapely.geometry import box
 from datetime import datetime, timedelta
@@ -111,8 +112,73 @@ CLEAN_TABLES_DIR: str = "clean_tables"
 EXTRACTED_LAYERS_DIR: str = "extracted_layers"
 
 # --- Output directories ---
-OUT_HISTORICAL_DIR: str = "pixel_temporal_datasets_long"
-OUT_2025_DIR: str = "pixel_temporal_datasets_long_2025"
+OUT_HISTORICAL_DIR: str = "datasets/historical/pixel_level"
+OUT_2025_DIR: str = "datasets/2025/pixel_level"
+
+# --- Quality Control (UDM/UDM2) Clear Threshold ---
+# Minimum percentage of clear pixels required within the field boundary
+UDM_CLEAR_THRESHOLD: float = 80.0
+
+
+def get_mask_path_and_type(chip_path: str) -> tuple[str, bool]:
+    """
+    Given a spectral chip path, returns the corresponding mask file path
+    and whether it is UDM2 (True) or UDM (False).
+    """
+    dirname, filename = os.path.split(chip_path)
+    if "AnalyticMS_SR_8b_clip.tif" in filename:
+        mask_filename = filename.replace("AnalyticMS_SR_8b_clip.tif", "udm2_clip.tif")
+        return os.path.join(dirname, mask_filename), True
+    elif "Analytic_SR_clip.tif" in filename:
+        mask_filename = filename.replace("Analytic_SR_clip.tif", "udm_clip.tif")
+        return os.path.join(dirname, mask_filename), False
+    else:
+        if "_SR_8b_clip.tif" in filename:
+            mask_filename = filename.replace("_SR_8b_clip.tif", "_udm2_clip.tif")
+            return os.path.join(dirname, mask_filename), True
+        elif "_SR_clip.tif" in filename:
+            mask_filename = filename.replace("_SR_clip.tif", "_udm_clip.tif")
+            return os.path.join(dirname, mask_filename), False
+        else:
+            mask_filename = filename.replace(".tif", "_udm.tif")
+            return os.path.join(dirname, mask_filename), False
+
+
+def check_field_clear_percentage(mask_path: str, poly_geom_32636: Any, is_udm2: bool) -> float:
+    """
+    Computes the percentage of clear pixels within the field polygon.
+    Returns 100.0 if the mask file is missing (don't skip by default).
+    """
+    if not os.path.exists(mask_path):
+        return 100.0
+        
+    try:
+        with rasterio.open(mask_path) as src:
+            assert src.crs.to_epsg() == 32636, f"Expected mask EPSG:32636, got {src.crs}"
+            
+            # Mask the mask raster using the field polygon (using nodata=255 for uint8 compatibility)
+            out_image, out_transform = rasterio.mask.mask(src, [poly_geom_32636], crop=True, nodata=255)
+            
+            if is_udm2:
+                # UDM2: Band 1 is the "Clear" band (1 = Clear, 0 = Not Clear)
+                clear_band = out_image[0]
+                valid_mask = (clear_band == 1) | (clear_band == 0)
+                total_valid = valid_mask.sum()
+                if total_valid == 0:
+                    return 0.0
+                clear_pixels = (clear_band == 1).sum()
+                return float(clear_pixels) / float(total_valid) * 100.0
+            else:
+                # RapidEye UDM: 1-band. Value 0 is Clear. Value 1 is black fill.
+                udm_band = out_image[0]
+                valid_mask = (udm_band != 255) & (udm_band != 1)
+                total_valid = valid_mask.sum()
+                if total_valid == 0:
+                    return 0.0
+                clear_pixels = (udm_band[valid_mask] == 0).sum()
+                return float(clear_pixels) / float(total_valid) * 100.0
+    except Exception:
+        return 100.0
 
 
 def map_csv_to_field_info(csv_name: str) -> Optional[tuple[str, str, str]]:
@@ -171,15 +237,15 @@ def compute_local_glcm_features_lumped(W: np.ndarray, compute_asm: bool = False)
     return homo_val, entropy_val, asm_val
 
 
-def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -> str:
+def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -> tuple[str, int]:
     """
     Executes the pixel-level feature extraction for a single agricultural field.
-    Returns a status string indicating Success or Skip/Error reason.
+    Returns a tuple of (status_string, skipped_images_count).
     """
     try:
         mapping_info = map_csv_to_field_info(csv_name)
         if not mapping_info:
-            return f"[SKIP] {csv_name}: Excluded or skipped by mapping criteria"
+            return f"[SKIP] {csv_name}: Excluded or skipped by mapping criteria", 0
 
         short_name, poly_layer_name, year_group = mapping_info
         
@@ -195,7 +261,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
         os.makedirs(out_dir, exist_ok=True)
         out_csv_path = os.path.join(out_dir, f"{short_name}_pixel_features.csv")
         if os.path.exists(out_csv_path):
-            return f"[SUCCESS] {csv_name} -> {short_name}_pixel_features.csv (already exists)"
+            return f"[SUCCESS] {csv_name} -> {short_name}_pixel_features.csv (already exists)", 0
 
         csv_path = os.path.join(CLEAN_TABLES_DIR, csv_name)
         pts_gpkg_path = os.path.join(EXTRACTED_LAYERS_DIR, csv_name.replace(".csv", ".gpkg"))
@@ -211,7 +277,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
 
         # 2. Load Point Geometries
         if not os.path.exists(pts_gpkg_path):
-            return f"[ERROR] {csv_name}: Point GeoPackage {pts_gpkg_path} missing"
+            return f"[ERROR] {csv_name}: Point GeoPackage {pts_gpkg_path} missing", 0
         gdf_pts = gpd.read_file(pts_gpkg_path)
 
         # Assert same length and order of points as CSV
@@ -237,10 +303,10 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
             try:
                 gdf_poly = gpd.read_file(POLYGON_GPKG_PATH, layer=poly_layer_name)
             except Exception:
-                return f"[SKIP] {csv_name}: Polygon layer {poly_layer_name} not found in GPKG"
+                return f"[SKIP] {csv_name}: Polygon layer {poly_layer_name} not found in GPKG", 0
 
             if gdf_poly.empty:
-                return f"[SKIP] {csv_name}: Polygon layer {poly_layer_name} has no geometries"
+                return f"[SKIP] {csv_name}: Polygon layer {poly_layer_name} has no geometries", 0
             
             gdf_poly_32636 = gdf_poly.to_crs("EPSG:32636")
             poly_geom_32636 = gdf_poly_32636.geometry.iloc[0]
@@ -248,7 +314,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
         # 4. Resolve Date Range and Temporal Window
         csv_base = csv_name.replace(".csv", "")
         if csv_base not in sample_dates:
-            return f"[SKIP] {csv_name}: Sample date missing in sample_dates dictionary"
+            return f"[SKIP] {csv_name}: Sample date missing in sample_dates dictionary", 0
 
         s_date_str = sample_dates[csv_base]
         sample_date = pd.to_datetime(s_date_str, format="%d.%m.%y")
@@ -259,6 +325,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
         poly_box = box(*poly_bbox)
 
         valid_chips = []
+        skipped_count = 0
         for f in os.listdir(chips_dir):
             if not f.endswith(".tif") or "udm" in f.lower() or "sr" not in f.lower():
                 continue
@@ -275,12 +342,18 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                             date_str = match.group(1)
                             acq_date = pd.to_datetime(date_str)
                             if start_date <= acq_date <= sample_date:
-                                valid_chips.append({"path": chip_path, "date": acq_date})
+                                # Retrieve mask path and type (UDM vs UDM2)
+                                mask_path, is_udm2 = get_mask_path_and_type(chip_path)
+                                clear_pct = check_field_clear_percentage(mask_path, poly_geom_32636, is_udm2)
+                                if clear_pct >= UDM_CLEAR_THRESHOLD:
+                                    valid_chips.append({"path": chip_path, "date": acq_date})
+                                else:
+                                    skipped_count += 1
             except Exception:
                 pass
 
         if not valid_chips:
-            return f"[SKIP] {csv_name}: No overlapping chips found"
+            return f"[SKIP] {csv_name}: No overlapping chips found", skipped_count
 
         # 6. Apply strict 4-day temporal pruning
         unique_dates = sorted(list(set([c["date"] for c in valid_chips])))
@@ -292,7 +365,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                     selected_dates.append(d)
 
         if len(selected_dates) < 3:
-            return f"[SKIP] {csv_name}: Less than 3 temporally spaced images in 60-day window"
+            return f"[SKIP] {csv_name}: Less than 3 temporally spaced images in 60-day window", skipped_count
 
         date_to_chips = {d: [] for d in selected_dates}
         for c in valid_chips:
@@ -315,7 +388,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
             for chip_path in date_to_chips[d]:
                 try:
                     with rasterio.open(chip_path) as src:
-                        out_image, out_transform = rasterio.mask.mask(src, [poly_geom_32636], crop=True, nodata=0)
+                        out_image, out_transform = rasterio.mask.mask(src, [poly_geom_32636.buffer(15)], crop=True, nodata=0)
                         nir_band = out_image[nir_idx]
                         valid_count = (nir_band > 0).sum()
                         if valid_count > best_pixel_count:
@@ -328,7 +401,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                     pass
 
         if best_pixel_count <= 0 or best_chip_path is None:
-            return f"[ERROR] {csv_name}: No pixels with NIR > 0 found inside polygon in any overlapping chip"
+            return f"[ERROR] {csv_name}: No pixels with NIR > 0 found inside polygon in any overlapping chip", skipped_count
 
         # Generate spatial coordinates based on best chip
         nir_master = best_out_image[nir_idx]
@@ -341,7 +414,35 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
         transformer_to_wgs84 = pyproj.Transformer.from_crs(best_src_master_crs, "EPSG:4326", always_xy=True)
         lons_wgs84, lats_wgs84 = transformer_to_wgs84.transform(xs_utm36n, ys_utm36n)
 
-        # 8. Match Ground-Truth Points to Pixel Centroids using KDTree
+        # Open best chip to get the target grid with 15-pixel padding
+        with rasterio.open(best_chip_path) as src_master:
+            minx, miny, maxx, maxy = poly_geom_32636.bounds
+            py_min, px_min = src_master.index(minx, maxy)
+            py_max, px_max = src_master.index(maxx, miny)
+
+            # Master padded window bounds
+            master_row_start = max(0, min(py_min, py_max) - 15)
+            master_row_end = min(src_master.height, max(py_min, py_max) + 15)
+            master_col_start = max(0, min(px_min, px_max) - 15)
+            master_col_end = min(src_master.width, max(px_min, px_max) + 15)
+
+            master_win = Window(
+                master_col_start,
+                master_row_start,
+                master_col_end - master_col_start,
+                master_row_end - master_row_start
+            )
+            master_win_transform = src_master.window_transform(master_win)
+            master_win_width = master_win.width
+            master_win_height = master_win.height
+            master_win_crs = src_master.crs
+
+        # Convert UTM coordinates of valid centers to row/col inside the master padded window
+        py_wins, px_wins = rasterio.transform.rowcol(master_win_transform, xs_utm36n, ys_utm36n)
+        py_wins = np.array(py_wins)
+        px_wins = np.array(px_wins)
+
+        # 8. Match Ground-Truth Points to Pixel Centroids using KDTree and Propagate 3x3 Window
         gdf_pts_proj = gdf_pts.to_crs("EPSG:32636")
         assert gdf_pts_proj.crs == best_src_master_crs, f"CRS mismatch: {gdf_pts_proj.crs} != {best_src_master_crs}"
         
@@ -352,66 +453,112 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
         distances, closest_indices = tree.query(pt_coords_utm36n)
 
         pixel_to_sample = {}
+        pixel_best_dist = {}
         for i, idx in enumerate(closest_indices):
             pt_id = gdf_pts["Point_ID_clean"].iloc[i]
             aleket_val = gdf_pts["Aleket_cnt_clean"].iloc[i]
-            pixel_to_sample[idx] = (pt_id, aleket_val)
+            pt_x = gdf_pts_proj.geometry.iloc[i].x
+            pt_y = gdf_pts_proj.geometry.iloc[i].y
+            
+            # Anchor pixel coordinates in the master grid window
+            row_anchor = py_wins[idx]
+            col_anchor = px_wins[idx]
+            
+            # Propagate label to the 3x3 window around the anchor
+            for idx_neighbor in range(len(xs_utm36n)):
+                r = py_wins[idx_neighbor]
+                c = px_wins[idx_neighbor]
+                if abs(r - row_anchor) <= 1 and abs(c - col_anchor) <= 1:
+                    # Calculate metric distance to prioritize the closest ground-truth point in case of overlap
+                    dx = xs_utm36n[idx_neighbor] - pt_x
+                    dy = ys_utm36n[idx_neighbor] - pt_y
+                    dist_to_pt = np.sqrt(dx**2 + dy**2)
+                    
+                    if idx_neighbor not in pixel_to_sample or dist_to_pt < pixel_best_dist[idx_neighbor]:
+                        pixel_to_sample[idx_neighbor] = (pt_id, aleket_val)
+                        pixel_best_dist[idx_neighbor] = dist_to_pt
 
         # 9. Time-Series Extraction loop
         records = []
+        valid_image_seq = 1
 
-        for date_seq, d in enumerate(selected_dates, start=1):
+        for d in selected_dates:
             date_str = d.strftime("%d/%m/%Y")
             days_before = (sample_date - d).days
             chip_path = date_to_chips[d][0]
+            
+            date_records = []
 
             try:
                 with rasterio.open(chip_path) as src:
                     assert src.crs.to_epsg() == 32636, f"Expected EPSG:32636, got {src.crs}"
 
-                    minx, miny, maxx, maxy = poly_geom_32636.bounds
-                    py_min, px_min = src.index(minx, maxy)
-                    py_max, px_max = src.index(maxx, miny)
+                    # Determine target window bounds in CRS space (UTM 36N)
+                    t_minx, t_miny, t_maxx, t_maxy = rasterio.transform.array_bounds(
+                        master_win_height, master_win_width, master_win_transform
+                    )
 
-                    row_start = max(0, min(py_min, py_max) - 10)
-                    row_end = min(src.height, max(py_min, py_max) + 10)
-                    col_start = max(0, min(px_min, px_max) - 10)
-                    col_end = min(src.width, max(px_min, px_max) + 10)
+                    # Convert target window corners to pixel coordinates in the date chip
+                    py_min_src, px_min_src = src.index(t_minx, t_maxy)
+                    py_max_src, px_max_src = src.index(t_maxx, t_miny)
 
-                    win = Window(col_start, row_start, col_end - col_start, row_end - row_start)
+                    # Read window from date chip with a 5-pixel buffer margin to allow for resampling context
+                    src_row_start = max(0, min(py_min_src, py_max_src) - 5)
+                    src_row_end = min(src.height, max(py_min_src, py_max_src) + 5)
+                    src_col_start = max(0, min(px_min_src, px_max_src) - 5)
+                    src_col_end = min(src.width, max(px_min_src, px_max_src) + 5)
+
+                    if src_row_end <= src_row_start or src_col_end <= src_col_start:
+                        raise ValueError(f"Date chip does not overlap master window: {chip_path}")
+
+                    win = Window(src_col_start, src_row_start, src_col_end - src_col_start, src_row_end - src_row_start)
                     win_transform = src.window_transform(win)
-                    data = src.read(window=win).astype(float)
+                    data_raw = src.read(window=win).astype(np.float32)
 
-                    green_band = data[green_idx]
-                    red_band = data[red_idx]
-                    red_edge_band = data[red_edge_idx]
-                    nir_band = data[nir_idx]
+                    # Prepare destination array for the warped date chip bands
+                    warped_data = np.zeros((src.count, master_win_height, master_win_width), dtype=np.float32)
+
+                    reproject(
+                        source=data_raw,
+                        destination=warped_data,
+                        src_transform=win_transform,
+                        src_crs=src.crs,
+                        dst_transform=master_win_transform,
+                        dst_crs=master_win_crs,
+                        resampling=Resampling.nearest
+                    )
+
+                    green_band = warped_data[green_idx]
+                    red_band = warped_data[red_idx]
+                    red_edge_band = warped_data[red_edge_idx]
+                    nir_band = warped_data[nir_idx]
 
                     denom_ndvi = nir_band + red_band
-                    ndvi_full = np.divide(nir_band - red_band, denom_ndvi, out=np.full_like(nir_band, np.nan), where=denom_ndvi != 0)
+                    ndvi_full = np.divide(nir_band - red_band, denom_ndvi, out=np.zeros_like(nir_band), where=denom_ndvi != 0)
+                    ndvi_full = np.nan_to_num(ndvi_full, nan=0.0)
 
                     denom_gndvi = nir_band + green_band
-                    gndvi_full = np.divide(nir_band - green_band, denom_gndvi, out=np.full_like(nir_band, np.nan), where=denom_gndvi != 0)
+                    gndvi_full = np.divide(nir_band - green_band, denom_gndvi, out=np.zeros_like(nir_band), where=denom_gndvi != 0)
+                    gndvi_full = np.nan_to_num(gndvi_full, nan=0.0)
 
-                    gr_ratio_full = np.divide(green_band, red_band, out=np.full_like(green_band, np.nan), where=red_band != 0)
+                    gr_ratio_full = np.divide(green_band, red_band, out=np.zeros_like(green_band), where=red_band != 0)
+                    gr_ratio_full = np.nan_to_num(gr_ratio_full, nan=0.0)
 
                     denom_ndre = nir_band + red_edge_band
-                    ndre_full = np.divide(nir_band - red_edge_band, denom_ndre, out=np.full_like(nir_band, np.nan), where=denom_ndre != 0)
+                    ndre_full = np.divide(nir_band - red_edge_band, denom_ndre, out=np.zeros_like(nir_band), where=denom_ndre != 0)
+                    ndre_full = np.nan_to_num(ndre_full, nan=0.0)
 
                     # Pre-convert nir_band to uint8 once for the entire slice
                     nir_8bit_full = np.clip(nir_band / 10000.0 * 255, 0, 255).astype(np.uint8)
 
-                    # Vectorized pre-calculation of 3x3 local stats
+                    # Vectorized pre-calculation of 3x3 local stats on warped array
                     mean_green_band = uniform_filter(green_band, size=3, mode='reflect')
                     mean_ndvi_band = uniform_filter(ndvi_full, size=3, mode='reflect')
-                    std_ndvi_band = np.sqrt(np.maximum(0, uniform_filter(ndvi_full**2, size=3, mode='reflect') - mean_ndvi_band**2))
+                    var_ndvi = uniform_filter(ndvi_full**2, size=3, mode='reflect') - mean_ndvi_band**2
+                    std_ndvi_band = np.sqrt(np.maximum(0.0, var_ndvi))
                     mean_gndvi_band = uniform_filter(gndvi_full, size=3, mode='reflect')
                     mean_gr_ratio_band = uniform_filter(gr_ratio_full, size=3, mode='reflect')
                     mean_ndre_band = uniform_filter(ndre_full, size=3, mode='reflect')
-
-                    py_wins, px_wins = rasterio.transform.rowcol(win_transform, xs_utm36n, ys_utm36n)
-                    py_wins = np.array(py_wins)
-                    px_wins = np.array(px_wins)
 
                     for idx_in_valid in range(len(xs_utm36n)):
                         py_win = py_wins[idx_in_valid]
@@ -421,13 +568,13 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                         lat_val = lats_wgs84[idx_in_valid]
                         lon_val = lons_wgs84[idx_in_valid]
 
-                        # Check if pixel is close to slice edge or is nodata/NaN on this date
+                        # Check if pixel is close to slice edge or is nodata/zero on this date
                         if (py_win < 7 or px_win < 7 or 
-                            py_win >= data.shape[1] - 7 or px_win >= data.shape[2] - 7 or
+                            py_win >= master_win_height - 7 or px_win >= master_win_width - 7 or
                             np.isnan(nir_band[py_win, px_win]) or nir_band[py_win, px_win] <= 0):
                             
                             record = {
-                                "image": date_seq, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
+                                "image": None, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
                                 "lat": lat_val, "long": lon_val, "date": date_str, "Days_Before_Sample": days_before,
                                 "ndvi": np.nan, "ndvi_std": np.nan, "gndvi": np.nan, "green_red_ratio": np.nan,
                                 "ndre": np.nan, "green": np.nan,
@@ -435,7 +582,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                                 "homogeneity_5x5": np.nan, "homogeneity_15x15": np.nan,
                                 "asm_5x5": np.nan
                             }
-                            records.append(record)
+                            date_records.append(record)
                             continue
 
                         # Extract pre-calculated 3x3 statistics
@@ -446,27 +593,39 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                         mean_gr_ratio = mean_gr_ratio_band[py_win, px_win]
                         mean_ndre = mean_ndre_band[py_win, px_win]
 
-                        # Slices of pre-converted 8-bit image
-                        nir_win_5x5 = nir_8bit_full[py_win - 2 : py_win + 3, px_win - 2 : px_win + 3]
-                        nir_win_15x15 = nir_8bit_full[py_win - 7 : py_win + 8, px_win - 7 : px_win + 8]
+                        # Slices of pre-converted 8-bit image with index verification and try-except block
+                        try:
+                            # Slicing safeguards
+                            if py_win - 7 < 0 or px_win - 7 < 0 or py_win + 8 > master_win_height or px_win + 8 > master_win_width:
+                                raise IndexError("Local window slicing out of bounds")
 
-                        # Compute 5x5 texture
-                        if np.all(nir_win_5x5 == nir_win_5x5[0, 0]):
-                            homo_5x5 = 1.0
-                            asm_5x5 = 1.0
-                            entropy_5x5 = 0.0
-                        else:
-                            homo_5x5, entropy_5x5, asm_5x5 = compute_local_glcm_features_lumped(nir_win_5x5, compute_asm=True)
+                            nir_win_5x5 = nir_8bit_full[py_win - 2 : py_win + 3, px_win - 2 : px_win + 3]
+                            nir_win_15x15 = nir_8bit_full[py_win - 7 : py_win + 8, px_win - 7 : px_win + 8]
 
-                        # Compute 15x15 texture
-                        if np.all(nir_win_15x15 == nir_win_15x15[0, 0]):
-                            homo_15x15 = 1.0
-                            entropy_15x15 = 0.0
-                        else:
-                            homo_15x15, entropy_15x15, _ = compute_local_glcm_features_lumped(nir_win_15x15, compute_asm=False)
+                            # Compute 5x5 texture
+                            if np.all(nir_win_5x5 == nir_win_5x5[0, 0]):
+                                homo_5x5 = 1.0
+                                asm_5x5 = 1.0
+                                entropy_5x5 = 0.0
+                            else:
+                                homo_5x5, entropy_5x5, asm_5x5 = compute_local_glcm_features_lumped(nir_win_5x5, compute_asm=True)
+
+                            # Compute 15x15 texture
+                            if np.all(nir_win_15x15 == nir_win_15x15[0, 0]):
+                                homo_15x15 = 1.0
+                                entropy_15x15 = 0.0
+                            else:
+                                homo_15x15, entropy_15x15, _ = compute_local_glcm_features_lumped(nir_win_15x15, compute_asm=False)
+
+                        except IndexError:
+                            homo_5x5 = np.nan
+                            entropy_5x5 = np.nan
+                            asm_5x5 = np.nan
+                            homo_15x15 = np.nan
+                            entropy_15x15 = np.nan
 
                         record = {
-                            "image": date_seq, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
+                            "image": None, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
                             "lat": lat_val, "long": lon_val, "date": date_str, "Days_Before_Sample": days_before,
                             "ndvi": mean_ndvi, "ndvi_std": std_ndvi, "gndvi": mean_gndvi, "green_red_ratio": mean_gr_ratio,
                             "ndre": mean_ndre, "green": mean_green,
@@ -474,7 +633,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                             "homogeneity_5x5": homo_5x5, "homogeneity_15x15": homo_15x15,
                             "asm_5x5": asm_5x5
                         }
-                        records.append(record)
+                        date_records.append(record)
             except Exception as e:
                 for idx_in_valid in range(len(xs_utm36n)):
                     pixel_id = idx_in_valid + 1
@@ -482,7 +641,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                     lat_val = lats_wgs84[idx_in_valid]
                     lon_val = lons_wgs84[idx_in_valid]
                     record = {
-                        "image": date_seq, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
+                        "image": None, "Pixel_ID": pixel_id, "Point_ID": pt_id, "Aleket_cnt": aleket_val,
                         "lat": lat_val, "long": lon_val, "date": date_str, "Days_Before_Sample": days_before,
                         "ndvi": np.nan, "ndvi_std": np.nan, "gndvi": np.nan, "green_red_ratio": np.nan,
                         "ndre": np.nan, "green": np.nan,
@@ -490,17 +649,51 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                         "homogeneity_5x5": np.nan, "homogeneity_15x15": np.nan,
                         "asm_5x5": np.nan
                     }
-                    records.append(record)
+                    date_records.append(record)
+
+            # Check if this date has any valid data (i.e. not all ndvi are NaN)
+            if date_records and not all(np.isnan(r["ndvi"]) for r in date_records):
+                for r in date_records:
+                    r["image"] = valid_image_seq
+                records.extend(date_records)
+                valid_image_seq += 1
+
+        # Check if we have at least 3 successful valid images for this field
+        num_successful_images = valid_image_seq - 1
+        if num_successful_images < 3:
+            return f"[SKIP] {csv_name}: Fewer than 3 valid (non-null) images after discarding empty dates", skipped_count
 
         if records:
             df_out = pd.DataFrame(records)
+            
+            # --- 1. Relative Spatial NDVI (Z-score per date only on this field) ---
+            grouped_spatial = df_out.groupby('date')['ndvi']
+            spatial_mean = grouped_spatial.transform('mean')
+            spatial_std = grouped_spatial.transform('std')
+            df_out['relative_spatial_ndvi'] = np.where(
+                spatial_std > 0,
+                (df_out['ndvi'] - spatial_mean) / spatial_std,
+                np.where(spatial_std == 0, 0.0, np.nan)
+            )
+            
+            # --- 2. Relative Temporal NDVI (Min-Max per pixel over the time series) ---
+            grouped_temporal = df_out.groupby('Pixel_ID')['ndvi']
+            temporal_min = grouped_temporal.transform('min')
+            temporal_max = grouped_temporal.transform('max')
+            temporal_diff = temporal_max - temporal_min
+            df_out['relative_temporal_ndvi'] = np.where(
+                temporal_diff > 0,
+                (df_out['ndvi'] - temporal_min) / temporal_diff,
+                np.where(temporal_diff == 0, 1.0, np.nan)
+            )
+
             df_out.to_csv(out_csv_path, index=False)
-            return f"[SUCCESS] {csv_name} -> {short_name}_pixel_features.csv ({len(df_out)} rows)"
+            return f"[SUCCESS] {csv_name} -> {short_name}_pixel_features.csv ({len(df_out)} rows, {num_successful_images} images, {skipped_count} skipped due to cloud cover)", skipped_count
         else:
-            return f"[WARNING] {csv_name}: No records extracted"
+            return f"[WARNING] {csv_name}: No records extracted", skipped_count
 
     except Exception as e:
-        return f"[ERROR] {csv_name}: Exception raised: {str(e)}"
+        return f"[ERROR] {csv_name}: Exception raised: {str(e)}", 0
 
 
 def run_pipeline() -> None:
@@ -545,19 +738,32 @@ def run_pipeline() -> None:
         for future in concurrent.futures.as_completed(future_to_csv):
             csv = future_to_csv[future]
             try:
-                status = future.result()
+                status, skipped_count = future.result()
                 print(status)
-                results.append(status)
+                results.append((csv, status, skipped_count))
             except Exception as e:
                 err_msg = f"[ERROR] {csv}: Process pool exception: {e}"
                 print(err_msg)
-                results.append(err_msg)
+                results.append((csv, err_msg, 0))
 
     print("\nPipeline execution complete.")
-    success_count = sum(1 for r in results if "[SUCCESS]" in r)
-    skip_count = sum(1 for r in results if "[SKIP]" in r)
-    error_count = sum(1 for r in results if "[ERROR]" in r)
+    success_count = sum(1 for _, r, _ in results if "[SUCCESS]" in r)
+    skip_count = sum(1 for _, r, _ in results if "[SKIP]" in r)
+    error_count = sum(1 for _, r, _ in results if "[ERROR]" in r)
     print(f"Summary: {success_count} fields successful, {skip_count} fields skipped, {error_count} errors.")
+
+    print("\n=== UDM Clear Threshold Skipping Summary ===")
+    total_skipped = 0
+    for csv, r, skipped in results:
+        mapping_info = map_csv_to_field_info(csv)
+        if mapping_info:
+            short_name, _, _ = mapping_info
+            if "already exists" in r:
+                print(f"Field: {short_name:35} | Skipped Images: N/A (Already processed, delete output to re-run)")
+            else:
+                print(f"Field: {short_name:35} | Skipped Images: {skipped}")
+                total_skipped += skipped
+    print(f"Total images skipped across all processed fields: {total_skipped}")
 
 
 if __name__ == "__main__":

@@ -293,33 +293,90 @@ The notebook contains a completely isolated, high-resolution execution branch sp
 * **Logic/Functions:**
   - `generate_individual_scatter_plots_homo()`: Renders GLCM Homogeneity scatter plots for 2025 fields to `visualizations_scatter_homo_2025/`.
 
-### [CELL 69 - 70] Core vs. Edge Buffer Analysis (2025 Fields)
-* **Description:** Runs spatial zoning, boundary buffering, and comparative temporal analysis on active 2025 fields.
-* **Target 2025 Fields, Paths, & Buffer Specs:**
-  1. **Edigan Field (2025):**
-     - Spatial Boundary Vector: `gadash_edigan_25_poly.gpkg`
-     - Cleaned Dataset Path: `field_temporal_datasets_long_2025/Monitor_GDD714_Broomrape_2025-06-05_long_features.csv`
-     - Sampling Date: `2025-06-05`
-     - Inward Boundary Buffer Margin: **0.5 Meters**
-  2. **Gonen Field (2025):**
-     - Spatial Boundary Vector: `gonen_kav_2_poly.gpkg`
-     - Cleaned Dataset Path: `field_temporal_datasets_long_2025/Broomrape_Sampling_Gonen_2025-06-30_long_features.csv`
-     - Sampling Date: `2025-06-30`
-     - Inward Boundary Buffer Margin: **5.0 Meters**
-* **Logic & Execution Steps:**
-  - `process_field_zones()`: Loads the field boundary and projects vector geometry from EPSG:4326 to a metric UTM system (Zone 36N, `EPSG:32636`).
-  - Computes the inward buffer boundary based on the metric margins (**0.5m** for Edigan, **5.0m** for Gonen).
-  - Classifies points into:
-    - **`Core`**: Points falling strictly inside the buffered geometry.
-    - **`Edge`**: Points falling outside the buffer (border margin or exterior GPS points).
-  - Merges zones with longitudinal dataset features.
-  - **Renders Outputs:**
-    1. **Spatial Boundary Maps:** Displays the field polygon boundary, a **dotted line** of the inward buffer, and ground truth points marked by zone classification (`Core` vs `Edge`) and colored by their terminal Aleket severity class.
-    2. **Comparative Temporal Trajectory Charts:** Plots a comparative line chart of NDVI trends over the 56-day observation window, contrasting the Core vs. Edge populations to study spatial infestation gradients.
+### [CELL 69] Gonen Subpolygons NDVI Extraction & Trajectory Plotting
+* **Description:** Loads Gonen subpolygons and pixel-level temporal NDVI datasets, filters coordinates, performs a spatial join, and plots mean NDVI trajectories for each Gonen subpolygon.
+* **Paths & Configurations:**
+  - Subpolygons GPKG: `qgis/gonen_8_poly.gpkg`
+  - Pixel Dataset: `pixel_temporal_datasets_long_2025/Gonen_2025_pixel_features.csv`
+  - Output Directory: `gonen_subpolygons_ndvi`
+* **Logic/Functions:**
+  - `main()`: Reads the subpolygons from the GPKG, loads the pixel features CSV, drops missing attributes, and converts coordinates to a GeoDataFrame using the WGS84 CRS (`EPSG:4326`).
+  - Reprojects the pixel GeoDataFrame to match the subpolygon native CRS.
+  - Asserts that both coordinate reference systems (CRS) are identical before performing a spatial join (`gpd.sjoin`) mapping each pixel centroid to its corresponding subpolygon.
+  - Groups pixels by subpolygon (`layer`) and date, computing the mean NDVI trajectory over time.
+  - Standardizes y-axis limits and plots individual trajectories for each subpolygon (saving plots as `{subpolygon_name}_mean_ndvi.png` in `gonen_subpolygons_ndvi/`).
+
+### [CELL 70] Gonen Subpolygons 2x4 NDVI Trajectory Grid by Aleket Severity
+* **Description:** Generates a unified high-resolution 2x4 grid layout of plots contrasting pixel NDVI trajectories grouped by terminal Aleket severity categories for the 8 Gonen subpolygons.
+* **Paths & Configurations:**
+  - Subpolygons GPKG: `qgis/gonen_8_poly.gpkg`
+  - Pixel Dataset: `pixel_temporal_datasets_long_2025/Gonen_2025_pixel_features.csv`
+  - Output File: `gonen_subpolygons_ndvi/gonen_subpolygons_comparison.png`
+* **Logic/Functions:**
+  - `map_aleket(val)`: Classifies Aleket severity counts into three groups: `"Aleket = 0"` (Healthy), `"Aleket = 1"` (Low), and `"Aleket = 2 or 3"` (Moderate/Severe).
+  - Performs a spatial join to assign pixels to their respective subpolygon layers (`west_up`, `west_center_up`, `east_center_up`, `east_up`, `west_down`, `west_center_down`, `east_center_down`, `east_down`).
+  - Computes the mean NDVI per date for each severity group and subpolygon.
+  - Sets uniform Y-axis limits across all 8 subplots to ensure visual comparability.
+  - Annotates each subplot with a text box displaying the sample size counts `n` for each severity category (`n(0)`, `n(1)`, `n(2,3)`).
+  - Displays a consolidated legend and saves a 300 DPI publication-quality figure.
+
+### [CELL 71] Gonen Subpolygons 2x4 Relative Spatial NDVI Trajectory Grid
+* **Description:** Compares the trajectories of *relative spatial NDVI* (spatial anomaly) grouped by Aleket severity categories in a 2x4 subpolygon layout.
+* **Paths & Configurations:**
+  - Subpolygons GPKG: `qgis/gonen_8_poly.gpkg`
+  - Pixel Dataset: `pixel_temporal_datasets_long_2025/Gonen_2025_pixel_features.csv`
+  - Output File: `gonen_subpolygons_ndvi/gonen_subpolygons_relative_spatial_comparison.png`
+* **Logic/Functions:**
+  - Maps Aleket counts into three categories (`0`, `1`, and `2 or 3`).
+  - Calculates the mean `relative_spatial_ndvi` (representing how a pixel deviates from the field's spatial average NDVI) for each severity class in each of the 8 subpolygons.
+  - Plots trajectories in a 2x4 subplot layout, standardizes Y-axis ranges, and prints sample size boxes.
+  - Saves the resulting comparative figure at 300 DPI.
+
+### [CELL 72] Global NDVI Trajectory Generation for Historical & 2025 Fields
+* **Description:** Loops over all historical and 2025 fields, processes their pixel-level temporal NDVI data, and generates publication-quality trajectory plots of mean NDVI.
+* **Paths & Configurations:**
+  - Historical inputs: `pixel_temporal_datasets_long/`
+  - 2025 inputs: `pixel_temporal_datasets_long_2025/`
+  - Historical outputs: `visualizations_pixel_fields_ndvi_historical/`
+  - 2025 outputs: `visualizations_pixel_fields_ndvi_2025/`
+* **Logic/Functions:**
+  - `plot_field_ndvi_trajectory(csv_path, output_dir)`: Loads the pixel temporal features, drops missing NDVI records, parses dates, and computes chronological mean NDVI. Plots the trajectory using colorblind-friendly forest green (`#2e7d32`), adds a text box with the unique pixel count `n`, and saves the plot at 300 DPI.
+  - `main()`: Automatically discovers all field CSVs in both folders and calls the plotting function.
 
 ---
 
-## 3. Data Science & Geospatial Best Practices Enforced
+## 3. Standalone Geospatial Data & Buffer Analysis Scripts
+
+Beyond the main pipeline notebook, the codebase includes highly optimized python scripts for handling pixel-level extraction and spatial border buffer analysis:
+
+### 1. [build_pixel_datasets.py](file:///c:/Users/dani9/.gemini/antigravity/scratch/thesis_Code/build_pixel_datasets.py)
+* **Description:** A highly optimized data pipeline script for extracting pixel-level spectral and GLCM texture features over a 56-day observation window.
+* **Optimization Features:**
+  - **Vectorization:** Fully vectorized NumPy calculations for spectral indices and GLCM metrics.
+  - **GLCM Acceleration:** Uses pre-allocated flat homogeneity weights to compute canopy heterogeneity.
+  - **Parallel Processing:** Utilizes Python's `concurrent.futures` to process fields in parallel.
+  - **Robustness:** Includes resume capability to prevent re-extracting fields that are already completed.
+
+### 2. [plot_buffer_std_2025.py](file:///c:/Users/dani9/.gemini/antigravity/scratch/thesis_Code/plot_buffer_std_2025.py) & [plot_buffer_std_historical.py](file:///c:/Users/dani9/.gemini/antigravity/scratch/thesis_Code/plot_buffer_std_historical.py)
+* **Description:** Computes the standard deviation of NDVI in distance-to-border bins for each field's ground-truth points, grouped by terminal Aleket severity.
+* **Spatial Logic:**
+  - Projects geometries from WGS84 (`EPSG:4326`) to metric Israel Transverse Mercator / local UTM Zone 36N (`EPSG:32636`).
+  - Generates a convex hull for point groups, extracts boundaries, and calculates the signed metric distance to the border.
+  - Bins distances in 10-meter intervals (from -10m to 100m) and computes the standard deviation of NDVI for each Aleket severity class.
+  - Saves high-resolution (300 DPI) plots to `buffer_STD_2025/` and `buffer_STD/` respectively.
+
+### 3. [plot_pixel_buffer_std.py](file:///c:/Users/dani9/.gemini/antigravity/scratch/thesis_Code/plot_pixel_buffer_std.py)
+* **Description:** Performs a similar distance-to-border standard deviation analysis but on a much denser pixel-grid dataset.
+* **Spatial Logic:**
+  - Loads polygon geometries directly from the master vector package `qgis/all_layers_with_polygons.gpkg`.
+  - Asserts that pixel centroids and boundary polygons are aligned under `EPSG:32636`.
+  - Computes pixel-level signed distances to the boundary line, bins them, and plots standard deviation trajectories across distance.
+  - Saves figures to `buffer_STD_pixel_historical/` and `buffer_STD_pixel_2025/`.
+
+---
+
+## 4. Data Science & Geospatial Best Practices Enforced
 * **NumPy/Pandas Vectorization First:** Avoids slow Python iterative loops by performing column-wise vectorized scaling and feature manipulation on large spatial data frames.
 * **Safe Memory Management:** Utilizes Python `with rasterio.open(...) as src` context managers, ensuring that multi-gigabyte satellite orthotiles are closed immediately after pixel-level extractions.
 * **Exact Projections:** Avoids manual geometric calculation errors in angular coordinates by transforming all geometries to localized UTM (EPSG:32636, Zone 36N) before calculating distance buffers or overlays.
+* **Academic Visualization Standards:** Renders publication-quality, colorblind-friendly plots with explicit font sizes, tight layout spacing, and clear statistics/sample size annotations on the canvas.
