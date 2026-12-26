@@ -9,7 +9,7 @@ import warnings
 
 warnings.filterwarnings('ignore')
 
-nb_path = Path('gonen_curve_fitting_analysis.ipynb')
+nb_path = Path('ml_notebooks') / 'gonen_curve_fitting_analysis.ipynb'
 with open(nb_path, 'r', encoding='utf-8') as f:
     nb = json.load(f)
 

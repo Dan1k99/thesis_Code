@@ -1,10 +1,13 @@
-# Environment variables and API keys
+# Environment variables, API keys, and secrets
 .env
 .env.*
 !.env.example
 *.env
 *.key
 *.token
+*.pem
+*credentials*.json
+*secret*.json
 
 # Python cache and bytecode
 __pycache__/
@@ -24,9 +27,9 @@ venv.bak/
 # Jupyter Notebook checkpoints & backups
 .ipynb_checkpoints/
 *.ipynb.bak
-pipeline.ipynb.bak
+*.bak
 
-# IDE and OS metadata
+# IDE, OS, and Office temporary metadata
 .idea/
 .vscode/
 *.swp
@@ -34,8 +37,78 @@ pipeline.ipynb.bak
 .DS_Store
 Thumbs.db
 ehthumbs.db
+~$*
 
-# Large unclipped Planet raw satellite scenes (>100MB GitHub limit)
-data/raw_chips_2026/*AnalyticMS_SR.tif
-data/raw_chips_2026/*udm2.tif
-!data/raw_chips_2026/*_clip.tif
+# Netlify CLI local state & static GUI bundle
+.netlify/
+netlify_gui/
+
+# Temporary / scratch work
+scratch/
+
+# Research datasets, satellite imagery, and GIS files
+data/
+datasets/
+dataset_tier2_20m_buffer/
+clean_tables/
+extracted_layers/
+extracted_tables/
+field_temporal_datasets_long/
+field_temporal_datasets_long_*/
+pixel_temporal_datasets_long/
+pixel_temporal_datasets_long_*/
+coverage_matrices/
+coverage_matrices_*/
+gadashAndGonenChips/
+withPoly_2025/
+drive-download-*/
+planned_orders_multiseason/
+qgis/
+qgis_fiels/
+
+# Generated visualization & figure folders
+visualizations_*/
+buffer_STD*/
+gonen_subpolygons_*/
+*_field_trajectory/
+ndvi_gonen_gadash/
+ndvi_scatter_2025/
+outlier_images/
+
+# Data, geospatial, archive, model weight, and binary figure extensions
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.tif
+*.tiff
+*.tfw
+*.ovr
+*.gpkg
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+*.geojson
+*.qlr
+*.npz
+*.npy
+*.pt
+*.pth
+*.h5
+*.pkl
+*.joblib
+*.zip
+*.tar
+*.gz
+*.7z
+*.rar
+*.pdf
+*.pptx
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.svg

@@ -30,32 +30,50 @@ OUT_DIRS = ["field_temporal_datasets_long", "datasets/historical/sample_level"]
 for d in OUT_DIRS:
     os.makedirs(d, exist_ok=True)
 
-# Comprehensive Sample Dates with adjusted anchors for multi-year field series
+# Master Ground-Truth Sample Dates for Historical Fields
 SAMPLE_DATES: Dict[str, str] = {
-    "Boundary_Fields_Addition_2010-12 — EHI_tet_2012": "28.06.12",
-    "Boundary_Fields_Addition_2010-12 — Geva_13_2012": "08.08.12",
-    "Boundary_Fields_Addition_2010-12 — Havat_Gadash_2_2012": "04.07.12",
-    "Boundary_Fields_Addition_2010-12 — Kfar_blum_b_2011": "28.06.11",
-    "Boundary_Fields_Addition_2010-12 — Kfar_blum_rekiak_E_2012": "19.06.12",
-    "Boundary_Fields_Addition_2010-12 — Kfar_horash_2011": "11.07.11",
-    "Boundary_Fields_Addition_2010-12 — Maale_gilboa_makruz_2011": "25.07.11",
-    "Boundary_Fields_Addition_2010-12 — Mesilot_mafrek_E_2011": "25.07.11",
-    "Boundary_Fields_Addition_2010-12 — Mesilot_um_savisa_2011": "21.07.11",
-    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_2011_hamra_vav": "12.07.11",
-    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_2011_shokef_alef": "11.07.11",
-    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_Kemach_W_2012": "02.07.11", # 2011 imagery cohort
-    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_kemach_E": "04.07.11",
-    "Boundary_Fields_Addition_2010-12 — Yaen_31_2012": "11.07.12",
-    "Boundary_Fields_Baseline_2011 — EHI_ablek_south": "14.07.11",
-    "Boundary_Fields_Baseline_2011 — Eden_gimel": "21.07.11",
-    "Boundary_Fields_Baseline_2011 — HavatGadash_30": "11.07.11",
-    "Boundary_Fields_Baseline_2011 — Hulata_krad_3_4": "11.07.11",
-    "Boundary_Fields_Baseline_2011 — Reem_bialik_west": "21.07.11",
+    "Boundary_Fields_Addition_2010-12 — EHI_tet_2012": "02.07.12",
+    "Boundary_Fields_Addition_2010-12 — Eden_d_2012": "14.06.12",
+    "Boundary_Fields_Addition_2010-12 — Eden_hei_2012": "15.06.12",
+    "Boundary_Fields_Addition_2010-12 — Gadasj_haemek_2010": "05.07.10",
+    "Boundary_Fields_Addition_2010-12 — Geva_13_2012": "28.06.12",
+    "Boundary_Fields_Addition_2010-12 — Havat_Gadash_2_2012": "26.07.12",
+    "Boundary_Fields_Addition_2010-12 — Kfar_blum_b_2011": "07.08.11",
+    "Boundary_Fields_Addition_2010-12 — Kfar_blum_rekiak_E_2012": "20.07.12",
+    "Boundary_Fields_Addition_2010-12 — Kfar_horash_2011": "01.07.11",
+    "Boundary_Fields_Addition_2010-12 — Maale_gilboa_makruz_2011": "10.06.11",
+    "Boundary_Fields_Addition_2010-12 — Mesilot_mafrek_E_2011": "22.06.11",
+    "Boundary_Fields_Addition_2010-12 — Mesilot_um_savisa_2011": "03.06.11",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_2011_hamra_vav": "02.06.11",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_2011_shokef_alef": "02.06.11",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_Kemach_W_2012": "09.06.11",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_hamra_hey_2012": "30.05.12",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_kemach_E": "09.06.11",
+    "Boundary_Fields_Addition_2010-12 — Sde_Eliyahu_tukan_d_2012": "06.06.12",
+    "Boundary_Fields_Addition_2010-12 — Sde_Nachum_2012": "21.06.12",
+    "Boundary_Fields_Addition_2010-12 — Yaen_31_2012": "05.07.12",
+    "Boundary_Fields_Baseline_2011 — EHI_ablek_south": "30.06.11",
+    "Boundary_Fields_Baseline_2011 — Eden_gimel": "03.06.11",
+    "Boundary_Fields_Baseline_2011 — HavatGadash_30": "07.08.11",
+    "Boundary_Fields_Baseline_2011 — Hulata_krad_3_4": "02.08.11",
+    "Boundary_Fields_Baseline_2011 — Reem_bialik_west": "14.07.11",
     "Boundary_Fields_Baseline_2011 — Reem_damon_5": "14.07.11",
     "Boundary_Fields_Baseline_2011 — Yaen_kavnoa": "25.07.11",
     "Boundary_Fields_Baseline_2011 — Yagur_buki": "21.07.11",
-    "fields_2010 — EHI_emek_d_points": "20.05.10", # April-May 2010 imagery cohort
-    "fields_2010 — EHI_hey_points": "20.05.10"
+    "fields_2010 — Dan_BeitHilel_east": "10.08.10",
+    "fields_2010 — Dan_Namme4east_1_points": "25.08.10",
+    "fields_2010 — Dan_Namme4east_2_points": "25.08.10",
+    "fields_2010 — EHI_emek_d_points": "01.06.10",
+    "fields_2010 — EHI_hey_points": "01.06.10",
+    "fields_2010 — Geva": "01.06.10",
+    "fields_2010 — havateden_hey_points": "09.06.10",
+    "fields_2010 — HavatGadash": "28.07.10",
+    "fields_2010 — Hulata_west_points": "17.08.10",
+    "fields_2010 — Yagur72": "12.07.10",
+    "fields_2010 — Yagur90": "14.07.10",
+    "fields_2010 — Yifaat_Kishon1_points": "21.07.10",
+    "fields_2010 — Yifaat_vav": "18.07.10",
+    "fields_2010 — kfarHahoresh_37": "18.07.10"
 }
 
 
@@ -84,7 +102,7 @@ def get_valid_chips_for_field(field_gdf: gpd.GeoDataFrame, chips_dir: str, sampl
             continue
 
         days_diff = (sample_date - chip_date).days
-        if not (-10 <= days_diff <= 70): # Flexible window for historical overpasses
+        if not (0 <= days_diff <= 54):  # Strict 54-day observation window
             continue
 
         try:
@@ -96,7 +114,7 @@ def get_valid_chips_for_field(field_gdf: gpd.GeoDataFrame, chips_dir: str, sampl
                     valid_chips.append({
                         'path': full_path,
                         'date': chip_date,
-                        'days_before': max(1, days_diff)
+                        'days_before': days_diff
                     })
         except Exception:
             continue
@@ -259,7 +277,7 @@ def rebuild_historical_field(field_name: str, s_date_str: str) -> None:
 
         for img_seq, d in enumerate(selected_dates, start=1):
             date_str = d.strftime('%d/%m/%Y')
-            dbs = max(1, (sample_date - d).days)
+            dbs = (sample_date - d).days
 
             record = {
                 'image': img_seq,
@@ -295,7 +313,12 @@ def rebuild_historical_field(field_name: str, s_date_str: str) -> None:
             'image', 'Point_ID', 'Aleket_cnt', 'lat', 'long', 'date', 'Days_Before_Sample',
             'ndvi', 'ndvi_std', 'gndvi', 'green_red_ratio', 'ndre', 'entropy', 'green', 'homogeneity', 'asm'
         ]
-        final_df = final_df[target_cols]
+        existing_cols = [c for c in target_cols if c in final_df.columns]
+        final_df = final_df[existing_cols]
+
+        # Ensure canonical row ordering matching 2025: image ascending, then numeric Point_ID ascending
+        final_df['_num_id'] = pd.to_numeric(final_df['Point_ID'], errors='coerce')
+        final_df = final_df.sort_values(by=['image', '_num_id'], kind='stable').drop(columns=['_num_id'])
 
         valid_ndvi_count = final_df['ndvi'].notnull().sum()
         print(f"  -> Successfully generated {len(final_df)} rows ({valid_ndvi_count}/{len(final_df)} non-null NDVI)", flush=True)

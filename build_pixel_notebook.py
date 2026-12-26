@@ -735,7 +735,8 @@ Based on the empirical evidence revealed across the **2.11 million pixel-level o
 
 if __name__ == "__main__":
     nb = create_pixel_eda_notebook()
-    nb_path = Path("01_pixel_level.ipynb")
+    nb_path = Path("ml_notebooks") / "01_pixel_level.ipynb"
+    nb_path.parent.mkdir(parents=True, exist_ok=True)
     with open(nb_path, "w", encoding="utf-8") as f:
         nbformat.write(nb, f)
     print(f"Successfully generated {nb_path.resolve()}")

@@ -13,6 +13,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.optimize import curve_fit
+from scipy.stats import chi2_contingency
+
+from fit_gonen_trajectories import FEATURES_TO_FIT, fit_all_models_for_trajectory
 
 warnings.filterwarnings("ignore")
 
@@ -24,6 +27,7 @@ plt.rc("ytick", labelsize=9)
 plt.rc("legend", fontsize=9)
 
 RESULTS_CSV = Path("clean_tables/gonen_subpolygons_curve_fitting_results.csv")
+BINARY_RESULTS_CSV = Path("clean_tables/gonen_subpolygons_curve_fitting_results_binary.csv")
 JOINED_CSV = Path("clean_tables/gonen_subpolygons_pixels_joined.csv")
 ART_DIR = Path(r"C:\Users\dani9\.gemini\antigravity-ide\brain\9fc6d7dc-9cc8-4c60-b453-798935b25eec")
 VIZ_DIR = Path("visualizations_statistics")
@@ -121,6 +125,233 @@ def generate_macro_model_aic_plot(df_results: pd.DataFrame):
     fig.tight_layout()
     fig.subplots_adjust(top=0.88)
     save_fig(fig, "gonen_macro_model_aic_selection.png")
+
+
+# -----------------------------------------------------------------------------
+# Macro Plot 1B: Binary Model Selection & AIC Performance (0 vs 1+2+3)
+# -----------------------------------------------------------------------------
+def fit_binary_broomrape_trajectories(df_joined: pd.DataFrame) -> pd.DataFrame:
+    """
+    Fits Linear, Quadratic, Exponential Decay, and Sigmoid curves per subpolygon
+    and feature for binary broomrape groups: '0' (Healthy) vs '1+2+3' (Infested).
+
+    Parameters
+    ----------
+    df_joined : pd.DataFrame
+        Pixel-level joined Gonen subpolygon dataset containing columns
+        'Aleket_cnt', 'date', 'layer', and the 7 spectral/textural features.
+
+    Returns
+    -------
+    pd.DataFrame
+        Curve-fitting results table with columns ['Feature', 'Subpolygon',
+        'Aleket_Group', 'Best_Function_Fit', 'Parameters', 'R2_Score', 'AIC'].
+    """
+    df = df_joined.copy()
+
+    # Tabular schema assertion on Aleket_cnt (non-null integer values in [0, 15])
+    valid_aleket = df["Aleket_cnt"].dropna()
+    assert not valid_aleket.empty, "Aleket_cnt column contains no non-null values."
+    assert np.all(np.isclose(valid_aleket, np.round(valid_aleket))), (
+        "Aleket_cnt contains non-integer values."
+    )
+    aleket_int = valid_aleket.astype(int)
+    assert int(aleket_int.min()) >= 0 and int(aleket_int.max()) <= 15, (
+        f"Aleket_cnt values out of expected range [0, 15]: "
+        f"[{aleket_int.min()}, {aleket_int.max()}]."
+    )
+
+    df["date_dt"] = pd.to_datetime(df["date"], format="%d/%m/%Y")
+
+    def map_binary_label(val: float) -> str | None:
+        if pd.isna(val):
+            return None
+        val_int = int(val)
+        if val_int == 0:
+            return "0"
+        if val_int in (1, 2, 3):
+            return "1+2+3"
+        return None
+
+    df["binary_group"] = df["Aleket_cnt"].apply(map_binary_label)
+    df_filtered = df[df["binary_group"].notna()].copy()
+    min_date = df_filtered["date_dt"].min()
+    df_filtered["t_days"] = (df_filtered["date_dt"] - min_date).dt.days
+
+    subpolygons = sorted(df_filtered["layer"].unique())
+    binary_groups = ["0", "1+2+3"]
+    records: List[Dict] = []
+
+    for col_name, display_name in FEATURES_TO_FIT:
+        grouped = (
+            df_filtered.groupby(["layer", "binary_group", "date_dt", "t_days"])[col_name]
+            .mean()
+            .reset_index()
+            .sort_values("date_dt")
+        )
+        for poly_name in subpolygons:
+            for grp_label in binary_groups:
+                sub_df = grouped[
+                    (grouped["layer"] == poly_name)
+                    & (grouped["binary_group"] == grp_label)
+                ]
+                if len(sub_df) < 3:
+                    continue
+                t_days = sub_df["t_days"].values.astype(float)
+                y_vals = sub_df[col_name].values.astype(float)
+                records.extend(
+                    fit_all_models_for_trajectory(
+                        display_name, poly_name, grp_label, t_days, y_vals
+                    )
+                )
+
+    df_binary = pd.DataFrame(records)
+    assert not df_binary.empty, "Binary curve fitting produced no rows."
+    assert set(df_binary["Aleket_Group"].unique()).issubset({"0", "1+2+3"})
+
+    BINARY_RESULTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    df_binary.to_csv(BINARY_RESULTS_CSV, index=False, encoding="utf-8")
+    print(f"[SUCCESS] Saved binary curve fitting results to {BINARY_RESULTS_CSV}")
+    return df_binary
+
+
+def generate_macro_model_aic_binary_plot(df_binary_results: pd.DataFrame) -> None:
+    """
+    Plots optimal model dominance (% lowest AIC) across all 7 spectral and textural
+    features comparing Broomrape = 0 (Healthy) vs Broomrape = 1+2+3 (Infested).
+
+    Parameters
+    ----------
+    df_binary_results : pd.DataFrame
+        Fitted candidate model table for binary groups ('0' and '1+2+3') containing
+        'Feature', 'Subpolygon', 'Aleket_Group', 'Best_Function_Fit', and 'AIC'.
+    """
+    idx_min_aic = df_binary_results.groupby(
+        ["Feature", "Subpolygon", "Aleket_Group"]
+    )["AIC"].idxmin()
+    best_df = df_binary_results.loc[idx_min_aic.dropna()].copy()
+
+    features = [
+        "NDRE",
+        "NDVI",
+        "GNDVI",
+        "Green Band",
+        "Entropy (5x5)",
+        "Homogeneity (5x5)",
+        "ASM (5x5)",
+    ]
+    models = ["Exponential Decay", "Quadratic", "Sigmoid", "Linear"]
+    groups = ["0", "1+2+3"]
+    binary_colors = {"0": COLOR_HEALTHY, "1+2+3": COLOR_SEVERE}
+    binary_labels = {
+        "0": "Healthy (Broomrape = 0)",
+        "1+2+3": "Infested (Broomrape = 1+2+3)",
+    }
+
+    # Overall contingency test comparing winning model distribution (0 vs 1+2+3)
+    overall_ct = pd.crosstab(best_df["Aleket_Group"], best_df["Best_Function_Fit"])
+    overall_ct = overall_ct.loc[:, overall_ct.sum(axis=0) > 0]
+    chi2_stat, p_val, dof, _ = chi2_contingency(overall_ct)
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6.2), dpi=300, sharey=True)
+
+    for ax_idx, grp in enumerate(groups):
+        ax = axes[ax_idx]
+        sub_grp = best_df[best_df["Aleket_Group"] == grp]
+        n_polys = sub_grp["Subpolygon"].nunique()
+
+        ct = (
+            pd.crosstab(
+                sub_grp["Feature"], sub_grp["Best_Function_Fit"], normalize="index"
+            )
+            * 100.0
+        )
+        ct = ct.reindex(index=features, columns=models).fillna(0.0)
+
+        bottoms = np.zeros(len(features))
+        x = np.arange(len(features))
+        width = 0.55
+
+        for model_name in models:
+            vals = ct[model_name].values
+            ax.bar(
+                x,
+                vals,
+                width,
+                bottom=bottoms,
+                label=model_name,
+                color=MODEL_COLORS[model_name],
+                edgecolor="black",
+                linewidth=0.5,
+                alpha=0.9,
+            )
+            for i, (val, bot) in enumerate(zip(vals, bottoms)):
+                if val >= 10.0:
+                    ax.text(
+                        i,
+                        bot + val / 2.0,
+                        f"{val:.0f}%",
+                        ha="center",
+                        va="center",
+                        color="white",
+                        fontweight="bold",
+                        fontsize=8.5,
+                    )
+            bottoms += vals
+
+        ax.set_title(
+            f"{binary_labels[grp]}\n(n = {len(sub_grp)} Trajectories, {n_polys} Subpolygons)",
+            fontsize=11,
+            fontweight="bold",
+            color=binary_colors[grp],
+            pad=10,
+        )
+        ax.set_xticks(x)
+        ax.set_xticklabels(features, rotation=32, ha="right", fontsize=9, fontweight="bold")
+        ax.grid(True, linestyle="--", alpha=0.4, axis="y")
+        ax.set_ylim(0, 108)
+        if ax_idx == 0:
+            ax.set_ylabel("Optimal Model Dominance (% Lowest AIC)", fontsize=10, fontweight="bold")
+
+    # Shared legend above subplots so bars and labels are never obscured
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        title="Optimal Model (Lowest AIC)",
+        title_fontsize=9.5,
+        fontsize=9,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.915),
+        ncol=len(models),
+        frameon=True,
+        facecolor="white",
+    )
+
+    p_text = f"p = {p_val:.4f}" if p_val >= 0.0001 else "p < 0.0001"
+    fig.suptitle(
+        "Macro Model Selection Dominance (Lowest AIC): Broomrape = 0 vs. Broomrape = 1+2+3",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    fig.text(
+        0.5,
+        0.01,
+        f"Overall Model-Distribution Difference (0 vs. 1+2+3): "
+        f"χ²({dof}) = {chi2_stat:.2f}, {p_text} | Total N = {len(best_df)} trajectories",
+        ha="center",
+        va="bottom",
+        fontsize=9,
+        fontstyle="italic",
+        color="#333333",
+    )
+
+    fig.tight_layout(rect=(0.0, 0.04, 1.0, 0.84))
+    out_path = VIZ_DIR / "gonen_macro_model_aic_selection_binary.png"
+    fig.savefig(out_path, dpi=300, facecolor="white", bbox_inches="tight")
+    print(f"[SUCCESS] Saved binary AIC plot to {out_path}")
+    plt.close(fig)
 
 # -----------------------------------------------------------------------------
 # Macro Plot 2: Field-Wide Spatiotemporal Trajectories with Confidence Bands
@@ -317,6 +548,10 @@ def main():
     
     print("Generating Macro Plot 1: Model Selection & AIC Performance...")
     generate_macro_model_aic_plot(df_results)
+
+    print("Generating Macro Plot 1B: Binary Model Selection & AIC Performance (0 vs 1+2+3)...")
+    df_binary_results = fit_binary_broomrape_trajectories(df_joined)
+    generate_macro_model_aic_binary_plot(df_binary_results)
     
     print("Generating Macro Plot 2: Field-Wide Spatiotemporal Trajectories...")
     generate_macro_field_trajectories_plot(df_joined)

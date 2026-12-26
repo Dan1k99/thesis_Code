@@ -306,7 +306,17 @@ def process_sentinel2_field(field_key: str) -> None:
             v_gr = valid_pixels & (b4 > 0)
             green_red_ratio[v_gr] = b3[v_gr] / b4[v_gr]
 
-            ndvi_std = uniform_filter(np.nan_to_num(ndvi, nan=0.0), size=3)
+            # NaN-aware local 3x3 standard deviation of NDVI: sqrt(E[X^2] - E[X]^2)
+            valid_ndvi_mask = (~np.isnan(ndvi)).astype(np.float64)
+            ndvi_zero = np.nan_to_num(ndvi, nan=0.0).astype(np.float64)
+            count_3x3 = uniform_filter(valid_ndvi_mask, size=3, mode="constant", cval=0.0) * 9.0
+            sum_3x3 = uniform_filter(ndvi_zero, size=3, mode="constant", cval=0.0) * 9.0
+            sum_sq_3x3 = uniform_filter(ndvi_zero ** 2, size=3, mode="constant", cval=0.0) * 9.0
+            ndvi_std = np.full((grid_h, grid_w), np.nan, dtype=np.float32)
+            valid_std = (count_3x3 > 0.5) & (~np.isnan(ndvi))
+            mean_3x3 = sum_3x3[valid_std] / count_3x3[valid_std]
+            var_3x3 = (sum_sq_3x3[valid_std] / count_3x3[valid_std]) - (mean_3x3 ** 2)
+            ndvi_std[valid_std] = np.sqrt(np.maximum(0.0, var_3x3)).astype(np.float32)
 
             # GLCM Textures
             entropy_5x5, homo_5x5, asm_5x5 = compute_glcm_texture_layers(ndvi, patch_size=5)
@@ -421,12 +431,17 @@ def process_sentinel2_field(field_key: str) -> None:
     df_pixel = pd.DataFrame(pixel_records)
     df_5band = pd.DataFrame(band5_records)
 
-    # Compute relative temporal NDVI for pixel level
+    # Compute relative temporal NDVI for pixel level (per-pixel temporal Min-Max over [0, 1],
+    # matching build_pixel_datasets.py, build_2026_datasets.py, and build_multiseason_datasets.py)
     if not df_pixel.empty:
-        t0_pix = df_pixel[df_pixel["image"] == 1].set_index("Pixel_ID")["ndvi"]
-        df_pixel["relative_temporal_ndvi"] = df_pixel.apply(
-            lambda row: (row["ndvi"] - t0_pix.get(row["Pixel_ID"], np.nan)) / (t0_pix.get(row["Pixel_ID"], 1.0) if t0_pix.get(row["Pixel_ID"], 0) != 0 else 1.0),
-            axis=1
+        grouped_temporal = df_pixel.groupby("Pixel_ID")["ndvi"]
+        temporal_min = grouped_temporal.transform("min")
+        temporal_max = grouped_temporal.transform("max")
+        temporal_diff = temporal_max - temporal_min
+        df_pixel["relative_temporal_ndvi"] = np.where(
+            temporal_diff > 0,
+            (df_pixel["ndvi"] - temporal_min) / temporal_diff,
+            np.where(temporal_diff == 0, 1.0, np.nan),
         )
 
     # Enforce Exact Column Orders

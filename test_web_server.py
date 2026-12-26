@@ -40,6 +40,9 @@ class TestWebServer(unittest.TestCase):
             self.assertIn("era-select", html)
             self.assertIn("metric-sample-date", html)
             self.assertIn("observation-tbody", html)
+            self.assertIn("btn-aleket", html)
+            self.assertIn('data-index="Stress_Composite"', html)
+            self.assertNotIn('data-index="NDRE"', html)
 
     def test_api_catalog(self):
         url = f"http://127.0.0.1:{self.port}/api/catalog"
@@ -50,6 +53,8 @@ class TestWebServer(unittest.TestCase):
             self.assertIn("fields_by_era", data)
             self.assertIn("indices", data)
             self.assertIn("NDVI_norm", data["indices"])
+            self.assertIn("Stress_Composite", data["indices"])
+            self.assertNotIn("NDRE", data["indices"])
             self.assertGreater(len(data["eras"]), 0)
 
     def test_api_field_data(self):
@@ -63,6 +68,8 @@ class TestWebServer(unittest.TestCase):
             self.assertEqual(data["window_days"], 60)
             self.assertIn("observations", data)
             self.assertGreater(len(data["observations"]), 0)
+            self.assertIn("aleket_summary", data)
+            self.assertGreater(data["aleket_summary"]["total"], 0)
 
             # Assert all observations have 0 <= dbs <= 60
             for obs in data["observations"]:
@@ -70,6 +77,15 @@ class TestWebServer(unittest.TestCase):
                 self.assertLessEqual(obs["dbs"], 60)
                 self.assertIsNotNone(obs["mean"])
                 self.assertGreater(obs["pixel_count"], 0)
+
+    def test_api_render_with_aleket_patches(self):
+        url = f"http://127.0.0.1:{self.port}/api/render?era=2025&field=Gonen_2025&index=NDVI&norm=field_min_max&aleket=1&dpi=100"
+        with urllib.request.urlopen(url) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "image/png")
+            img_bytes = response.read()
+            self.assertGreater(len(img_bytes), 10000)
+            self.assertEqual(img_bytes[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_api_field_data_ndvi_norm(self):
         url = f"http://127.0.0.1:{self.port}/api/field_data?era=2025&field=Gonen_2025&index=NDVI_norm"
@@ -95,6 +111,15 @@ class TestWebServer(unittest.TestCase):
 
     def test_api_render_ndvi_norm(self):
         url = f"http://127.0.0.1:{self.port}/api/render?era=2025&field=Gonen_2025&index=NDVI_norm&norm=field_min_max&dpi=100"
+        with urllib.request.urlopen(url) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "image/png")
+            img_bytes = response.read()
+            self.assertGreater(len(img_bytes), 10000)
+            self.assertEqual(img_bytes[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_api_render_stress_composite(self):
+        url = f"http://127.0.0.1:{self.port}/api/render?era=2025&field=Gonen_2025&index=Stress_Composite&norm=field_min_max&aleket=1&dpi=100"
         with urllib.request.urlopen(url) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("Content-Type"), "image/png")

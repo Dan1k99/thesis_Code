@@ -14,12 +14,13 @@ import json
 import os
 import socket
 import sys
+import threading
 import urllib.parse
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -38,18 +39,20 @@ from field_index_visualizer import (
     ERA_2026,
     INDEX_NDVI,
     INDEX_GNDVI,
-    INDEX_NDRE,
     INDEX_GREEN_RED,
     INDEX_NDVI_NORM,
+    INDEX_STRESS_COMPOSITE,
     SUPPORTED_ERAS,
     SUPPORTED_INDICES,
     FIXED_SCALE_RANGES,
     FIELD_SAMPLE_DATES,
 )
 
-# Global visualizer instance
+# Global visualizer instance, render lock, and PNG cache
 CATALOG = FieldCatalog(base_dir=BASE_DIR)
 VISUALIZER = MultiTemporalVisualizer(catalog=CATALOG)
+_RENDER_LOCK = threading.Lock()
+_RENDER_PNG_CACHE: Dict[Tuple[str, str, str, str, str, bool, int], bytes] = {}
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -315,6 +318,67 @@ HTML_PAGE = """<!DOCTYPE html>
         .index-option.full-width {
             grid-column: span 2;
         }
+
+        /* Aleket Severity Toggle & Legend */
+        .btn-aleket {
+            width: 100%;
+            background-color: var(--bg-card);
+            color: var(--text-primary);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-md);
+            padding: 11px 14px;
+            font-size: 0.88rem;
+            font-weight: 600;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            transition: all 0.2s ease;
+        }
+
+        .btn-aleket:hover {
+            background-color: var(--bg-card-hover);
+            border-color: #6b7280;
+        }
+
+        .btn-aleket.active {
+            background-color: rgba(245, 158, 11, 0.15);
+            border-color: var(--accent-yellow);
+            box-shadow: 0 0 0 1px var(--accent-yellow);
+            color: #fbbf24;
+        }
+
+        .aleket-legend {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 6px;
+            margin-top: 6px;
+        }
+
+        .aleket-pill {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            padding: 5px 6px;
+            border-radius: 6px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            background-color: rgba(31, 41, 55, 0.8);
+            border: 1px solid var(--border-color);
+            font-family: 'JetBrains Mono', monospace;
+        }
+
+        .swatch {
+            width: 10px;
+            height: 10px;
+            border-radius: 2px;
+            display: inline-block;
+        }
+
+        .swatch-green { background-color: #22c55e; border: 1px solid #14532d; }
+        .swatch-orange { background-color: #f97316; border: 1px solid #7c2d12; }
+        .swatch-red { background-color: #ef4444; border: 1px solid #7f1d1d; }
 
         /* Action Buttons */
         .btn-render {
@@ -642,9 +706,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 <select id="field-select" onchange="onFieldChanged()"></select>
             </div>
 
-            <!-- Spectral Index -->
+            <!-- Spectral Index & Stress Composite -->
             <div class="form-group">
-                <label>Spectral Index</label>
+                <label>Spectral Index &amp; Composite</label>
                 <div class="index-grid">
                     <div class="index-option active" data-index="NDVI" onclick="selectIndex('NDVI')">
                         <span class="index-code">NDVI</span>
@@ -654,17 +718,40 @@ HTML_PAGE = """<!DOCTYPE html>
                         <span class="index-code">GNDVI</span>
                         <span class="index-desc">Chlorophyll</span>
                     </div>
-                    <div class="index-option" data-index="NDRE" onclick="selectIndex('NDRE')">
-                        <span class="index-code">NDRE</span>
-                        <span class="index-desc">Red-Edge Stress</span>
-                    </div>
                     <div class="index-option" data-index="Green/Red" onclick="selectIndex('Green/Red')">
                         <span class="index-code">Green/Red</span>
                         <span class="index-desc">Chlorosis Shift</span>
                     </div>
-                    <div class="index-option full-width" data-index="NDVI_norm" onclick="selectIndex('NDVI_norm')">
+                    <div class="index-option" data-index="NDVI_norm" onclick="selectIndex('NDVI_norm')">
                         <span class="index-code">NDVI_norm</span>
-                        <span class="index-desc">P95 Canopy Baseline Normalization</span>
+                        <span class="index-desc">P95 Baseline Norm</span>
+                    </div>
+                    <div class="index-option full-width" data-index="Stress_Composite" onclick="selectIndex('Stress_Composite')">
+                        <span class="index-code">🌈 Stress Composite — RGB (R=Red, G=Green, B=Blue)</span>
+                        <span class="index-desc">Normalized True-Color Red, Green &amp; Blue Bands</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Aleket Severity Patches Overlay Button -->
+            <div class="form-group">
+                <label>Ground-Truth Aleket Overlay</label>
+                <button type="button" id="btn-aleket" class="btn-aleket" onclick="toggleAleketPatches()">
+                    <span>🎯 Show Aleket Patches (3&times;3)</span>
+                    <span id="aleket-status-badge" style="font-size: 0.75rem; opacity: 0.85;">OFF</span>
+                </button>
+                <div class="aleket-legend">
+                    <div class="aleket-pill" title="Severity 0 (Healthy)">
+                        <span class="swatch swatch-green"></span>
+                        <span>0: <span id="aleket-cnt-0">0</span></span>
+                    </div>
+                    <div class="aleket-pill" title="Severity 1 (Mild)">
+                        <span class="swatch swatch-orange"></span>
+                        <span>1: <span id="aleket-cnt-1">0</span></span>
+                    </div>
+                    <div class="aleket-pill" title="Severity 2+3 (Moderate/Severe)">
+                        <span class="swatch swatch-red"></span>
+                        <span>2+3: <span id="aleket-cnt-23">0</span></span>
                     </div>
                 </div>
             </div>
@@ -672,7 +759,7 @@ HTML_PAGE = """<!DOCTYPE html>
             <!-- Normalization Mode -->
             <div class="form-group">
                 <label for="norm-select">Color Normalization</label>
-                <select id="norm-select">
+                <select id="norm-select" onchange="renderPlot()">
                     <option value="field_min_max" selected>Field Min-Max (Locked Across Dates)</option>
                     <option value="fixed_scientific">Fixed Scientific Scale</option>
                 </select>
@@ -690,7 +777,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
             <!-- Action Buttons -->
             <button class="btn-render" onclick="renderPlot()">
-                <span>⚡</span> Render 8-Panel Heatmap
+                <span>⚡</span> Render All Spatial Heatmaps
             </button>
             <button class="btn-download" onclick="downloadPlot()">
                 <span>📥</span> Download 300 DPI Publication Figure
@@ -719,7 +806,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 </div>
                 <div class="metric-item">
                     <span class="metric-label">Grid & Colormap</span>
-                    <span class="metric-val" style="color: #10b981;">RdYlGn (2x4 Grid)</span>
+                    <span class="metric-val" id="metric-grid" style="color: #10b981;">RdYlGn Grid</span>
                 </div>
             </div>
 
@@ -737,7 +824,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="table-header">
                     <div class="table-title">
                         <span class="brand-icon" style="width: 28px; height: 28px; font-size: 14px;">📋</span>
-                        <h3>60-Day Multi-Temporal Observation Records</h3>
+                        <h3>All Multi-Temporal Observation Records</h3>
                     </div>
                     <span class="badge badge-live" style="font-size: 0.72rem;">Strict Temporal Filter: 0 &le; DBS &le; 60 days</span>
                 </div>
@@ -774,6 +861,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <script>
         let catalogData = null;
         let selectedIndex = "NDVI";
+        let showAleket = false;
 
         // Fetch catalog configuration on page load
         async function initApp() {
@@ -820,15 +908,13 @@ HTML_PAGE = """<!DOCTYPE html>
             }
 
             onFieldChanged();
-            renderPlot();
         }
 
         function onFieldChanged() {
             const field = document.getElementById("field-select").value;
-            const era = document.getElementById("era-select").value;
             document.getElementById("metric-field").textContent = field || "None";
             document.getElementById("metric-index").textContent = selectedIndex;
-            loadFieldData();
+            renderPlot();
         }
 
         function selectIndex(idx) {
@@ -844,6 +930,20 @@ HTML_PAGE = """<!DOCTYPE html>
             renderPlot();
         }
 
+        function toggleAleketPatches() {
+            showAleket = !showAleket;
+            const btn = document.getElementById("btn-aleket");
+            const badge = document.getElementById("aleket-status-badge");
+            if (showAleket) {
+                btn.classList.add("active");
+                badge.textContent = "ON";
+            } else {
+                btn.classList.remove("active");
+                badge.textContent = "OFF";
+            }
+            renderPlot();
+        }
+
         function getQueryParams(dpi = 150) {
             const era = document.getElementById("era-select").value;
             const field = document.getElementById("field-select").value;
@@ -856,8 +956,8 @@ HTML_PAGE = """<!DOCTYPE html>
                 index: selectedIndex,
                 norm: norm,
                 source: source,
+                aleket: showAleket ? "1" : "0",
                 dpi: dpi,
-                t: new Date().getTime(),
             });
         }
 
@@ -873,7 +973,6 @@ HTML_PAGE = """<!DOCTYPE html>
                     field: field,
                     index: selectedIndex,
                     source: source,
-                    t: new Date().getTime(),
                 });
                 const res = await fetch("/api/field_data?" + params.toString());
                 const data = await res.json();
@@ -883,9 +982,18 @@ HTML_PAGE = """<!DOCTYPE html>
                 document.getElementById("metric-window").textContent = (data.window_start && data.sample_date) 
                     ? `${data.window_start} → ${data.sample_date}` 
                     : "Unknown";
+                const cmapLabel = selectedIndex === "Stress_Composite" ? "True-Color RGB (R:Red, G:Green, B:Blue)" : "RdYlGn";
+                document.getElementById("metric-grid").textContent = `${cmapLabel} (${data.total_available} Scenes)`;
+
+                // Update Aleket patch counts in sidebar legend
+                if (data.aleket_summary) {
+                    document.getElementById("aleket-cnt-0").textContent = data.aleket_summary.sev_0 || 0;
+                    document.getElementById("aleket-cnt-1").textContent = data.aleket_summary.sev_1 || 0;
+                    document.getElementById("aleket-cnt-23").textContent = data.aleket_summary.sev_2_3 || 0;
+                }
 
                 const subtitle = document.getElementById("table-subtitle");
-                subtitle.textContent = `Showing observations for ${data.field} strictly within the 60-day window leading up to ground-truth sample date (${data.sample_date}). Total observations: ${data.total_available}.`;
+                subtitle.textContent = `Showing all ${data.total_available} observation scenes for ${data.field} strictly within the 60-day sampling window leading up to sample date (${data.sample_date}). All scenes displayed in spatial heatmap grid.`;
 
                 const tbody = document.getElementById("observation-tbody");
                 tbody.innerHTML = "";
@@ -1049,24 +1157,18 @@ class VisualizerHTTPHandler(BaseHTTPRequestHandler):
                 temporal_series = VISUALIZER.get_field_temporal_series(
                     era, field, index_name, prefer_raster=prefer_raster
                 )
+                aleket_patches = CATALOG.get_aleket_patches(era, field)
+                sev_counts = {"0": 0, "1": 0, "2+3": 0}
+                for p in aleket_patches:
+                    sev_counts[p["severity_group"]] = sev_counts.get(p["severity_group"], 0) + 1
 
                 total_available = len(temporal_series)
-                if total_available > 8:
-                    sample_indices = np.linspace(0, total_available - 1, 8).round().astype(int)
-                    selected_indices = list(dict.fromkeys(sample_indices))
-                    if len(selected_indices) < 8 and total_available >= 8:
-                        selected_indices = list(range(8))
-                    panel_map = {idx: f"T{i + 1}" for i, idx in enumerate(selected_indices)}
-                else:
-                    panel_map = {i: f"T{i + 1}" for i in range(total_available)}
-
                 observations = []
                 for i, entry in enumerate(temporal_series):
-                    panel_label = panel_map.get(i, "-")
-                    is_displayed = i in panel_map
+                    panel_label = f"T{i + 1}"
                     observations.append({
                         "panel": panel_label,
-                        "is_displayed": is_displayed,
+                        "is_displayed": True,
                         "date": entry["date"],
                         "dbs": entry.get("dbs"),
                         "mean": round(float(entry["mean"]), 3) if entry.get("mean") is not None else None,
@@ -1083,6 +1185,12 @@ class VisualizerHTTPHandler(BaseHTTPRequestHandler):
                     "window_days": 60,
                     "total_available": total_available,
                     "observations": observations,
+                    "aleket_summary": {
+                        "total": len(aleket_patches),
+                        "sev_0": sev_counts["0"],
+                        "sev_1": sev_counts["1"],
+                        "sev_2_3": sev_counts["2+3"],
+                    },
                 }
 
                 self.send_response(HTTPStatus.OK)
@@ -1099,39 +1207,58 @@ class VisualizerHTTPHandler(BaseHTTPRequestHandler):
                 self.wfile.write(err_payload)
                 return
 
-        # 4. Render Heatmap API
+        # 4. Render Heatmap API (with thread-safe Matplotlib rendering and in-memory PNG cache)
         if path in ["/api/render", "/api/download"]:
             era = query_params.get("era", [ERA_2025])[0]
             field = query_params.get("field", ["Gonen_2025"])[0]
             index_name = query_params.get("index", [INDEX_NDVI])[0]
             norm_mode = query_params.get("norm", ["field_min_max"])[0]
             source_mode = query_params.get("source", ["auto"])[0]
+            show_aleket = query_params.get("aleket", ["0"])[0] in ("1", "true", "True")
             dpi_val = int(query_params.get("dpi", [150])[0])
 
-            try:
-                fig = VISUALIZER.plot_field(
-                    era=era,
-                    field_name=field,
-                    index_name=index_name,
-                    normalization_mode=norm_mode,
-                    data_source=source_mode,
-                )
+            cache_key = (era, field, index_name, norm_mode, source_mode, show_aleket, dpi_val)
 
-                buf = io.BytesIO()
-                fig.savefig(buf, format="png", dpi=dpi_val, bbox_inches="tight")
-                plt.close(fig)
-                buf.seek(0)
-                png_bytes = buf.getvalue()
+            try:
+                if cache_key in _RENDER_PNG_CACHE:
+                    png_bytes = _RENDER_PNG_CACHE[cache_key]
+                else:
+                    with _RENDER_LOCK:
+                        if cache_key in _RENDER_PNG_CACHE:
+                            png_bytes = _RENDER_PNG_CACHE[cache_key]
+                        else:
+                            fig = VISUALIZER.plot_field(
+                                era=era,
+                                field_name=field,
+                                index_name=index_name,
+                                normalization_mode=norm_mode,
+                                data_source=source_mode,
+                                show_aleket=show_aleket,
+                            )
+
+                            buf = io.BytesIO()
+                            if path == "/api/download":
+                                fig.savefig(buf, format="png", dpi=dpi_val, bbox_inches="tight")
+                            else:
+                                fig.savefig(buf, format="png", dpi=min(dpi_val, 120))
+                            plt.close(fig)
+                            buf.seek(0)
+                            png_bytes = buf.getvalue()
+
+                            if len(_RENDER_PNG_CACHE) >= 64:
+                                _RENDER_PNG_CACHE.clear()
+                            _RENDER_PNG_CACHE[cache_key] = png_bytes
 
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(png_bytes)))
 
                 if path == "/api/download":
-                    filename = f"{field}_{index_name}_{era.split()[0]}_300dpi.png"
+                    aleket_tag = "_aleket" if show_aleket else ""
+                    filename = f"{field}_{index_name}_{era.split()[0]}{aleket_tag}_300dpi.png"
                     self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 else:
-                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                    self.send_header("Cache-Control", "private, max-age=300")
 
                 self.end_headers()
                 self.wfile.write(png_bytes)

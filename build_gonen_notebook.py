@@ -374,7 +374,8 @@ nb = {
     'nbformat_minor': 5
 }
 
-out_path = Path('gonen_curve_fitting_analysis.ipynb')
+out_path = Path('ml_notebooks') / 'gonen_curve_fitting_analysis.ipynb'
+out_path.parent.mkdir(parents=True, exist_ok=True)
 with open(out_path, 'w', encoding='utf-8') as f:
     json.dump(nb, f, indent=2)
 

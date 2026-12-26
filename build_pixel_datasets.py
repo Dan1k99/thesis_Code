@@ -318,7 +318,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
 
         s_date_str = sample_dates[csv_base]
         sample_date = pd.to_datetime(s_date_str, format="%d.%m.%y")
-        start_date = sample_date - timedelta(days=60)
+        start_date = sample_date - timedelta(days=54)
 
         # 5. Search for Overlapping Chips in Bounding Box
         poly_bbox = poly_geom_32636.bounds
@@ -365,7 +365,7 @@ def process_single_field(csv_name: str, poly_geom_32636: Optional[Any] = None) -
                     selected_dates.append(d)
 
         if len(selected_dates) < 3:
-            return f"[SKIP] {csv_name}: Less than 3 temporally spaced images in 60-day window", skipped_count
+            return f"[SKIP] {csv_name}: Less than 3 temporally spaced images in 54-day window", skipped_count
 
         date_to_chips = {d: [] for d in selected_dates}
         for c in valid_chips:

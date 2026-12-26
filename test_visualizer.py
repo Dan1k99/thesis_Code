@@ -27,6 +27,7 @@ from field_index_visualizer import (
     INDEX_NDRE,
     INDEX_GREEN_RED,
     INDEX_NDVI_NORM,
+    INDEX_STRESS_COMPOSITE,
     FIELD_SAMPLE_DATES,
 )
 
@@ -211,6 +212,67 @@ class TestFieldIndexVisualizer(unittest.TestCase):
         self.assertNotIn("2011-06-06", eden_dates, "Eden_gimel must not contain post-sample chip 2011-06-06")
 
         print("[TEST PASS] Verified strict 60-day window filtering (0 <= DBS <= 60) for all test cases.")
+
+    def test_aleket_patches_extraction_and_overlay(self) -> None:
+        """Verifies 3x3 Aleket severity patches extraction and 3-color plot overlay."""
+        patches = self.catalog.get_aleket_patches(ERA_2025, "Gonen_2025")
+        self.assertGreater(len(patches), 100, "Expected >100 Aleket 3x3 patches for Gonen_2025")
+
+        sev_groups = {p["severity_group"] for p in patches}
+        self.assertTrue(sev_groups.issubset({"0", "1", "2+3"}))
+        self.assertEqual(sev_groups, {"0", "1", "2+3"}, "Expected all 3 severity groups in Gonen_2025")
+
+        save_file = OUTPUT_DIR / "2025_Gonen_2025_NDVI_aleket_patches_300dpi.png"
+        fig = self.visualizer.plot_field(
+            era=ERA_2025,
+            field_name="Gonen_2025",
+            index_name=INDEX_NDVI,
+            normalization_mode="field_min_max",
+            data_source="auto",
+            show_aleket=True,
+            save_path=save_file,
+        )
+        self.assertIsNotNone(fig)
+        self.assertTrue(save_file.exists())
+        plt.close(fig)
+        print(f"[TEST PASS] Aleket 3x3 patches overlay rendered ({len(patches)} patches).")
+
+    def test_stress_composite_prenormalized_5band(self) -> None:
+        """Verifies pre-normalized 5-band data and 3-channel True-Color RGB (R=Red, G=Green, B=Blue) rendering."""
+        df_5b = self.catalog.get_field_5band_dataframe(ERA_2025, "Gonen_2025")
+        self.assertIsNotNone(df_5b, "Expected 5-band DataFrame for Gonen_2025")
+        for col in ("blue_norm", "green_norm", "red_norm", "red_edge_norm", "nir_norm"):
+            self.assertIn(col, df_5b.columns, f"Missing pre-normalized column {col}")
+            valid_vals = df_5b[col].dropna()
+            self.assertGreater(len(valid_vals), 100)
+            self.assertGreaterEqual(float(valid_vals.min()), 0.0)
+            self.assertLessEqual(float(valid_vals.max()), 1.0)
+
+        series = self.visualizer.get_field_temporal_series(
+            era=ERA_2025,
+            field_name="Gonen_2025",
+            index_name=INDEX_STRESS_COMPOSITE,
+            prefer_raster=True,
+        )
+        self.assertGreater(len(series), 0, "Expected temporal series for Stress_Composite")
+        rgb_grid = series[0]["raster"]
+        self.assertEqual(rgb_grid.ndim, 3)
+        self.assertEqual(rgb_grid.shape[2], 3)
+
+        save_file = OUTPUT_DIR / "2025_Gonen_2025_Stress_Composite_aleket_300dpi.png"
+        fig = self.visualizer.plot_field(
+            era=ERA_2025,
+            field_name="Gonen_2025",
+            index_name=INDEX_STRESS_COMPOSITE,
+            normalization_mode="field_min_max",
+            data_source="auto",
+            show_aleket=True,
+            save_path=save_file,
+        )
+        self.assertIsNotNone(fig)
+        self.assertTrue(save_file.exists())
+        plt.close(fig)
+        print("[TEST PASS] 3-channel True-Color RGB (R=Red, G=Green, B=Blue) verified.")
 
 
 if __name__ == "__main__":
